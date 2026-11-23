@@ -1,0 +1,1033 @@
+import {
+  CodeHostAdapter,
+  FileFetcher,
+  ImportDeclaration,
+  LanguageAnalyzer,
+  NavigationTarget,
+  ParsedFile,
+  SourceLocation,
+  SymbolDefinition,
+  TokenContext,
+} from './types';
+
+export interface IndexManagerOptions {
+  maxCachedFiles?: number;
+  concurrency?: number;
+}
+
+export class IndexManager {
+  private readonly analyzers: LanguageAnalyzer[];
+  private readonly adapters: CodeHostAdapter[];
+  private readonly fetcher: FileFetcher;
+  private readonly maxCachedFiles: number;
+  private readonly concurrency: number;
+
+  /** Key: `${host}:${owner}/${repo}@${ref}:${filePath}` */
+  private readonly parsedFileCache = new Map<string, ParsedFile>();
+  /** Tracks files known not to exist (404) to avoid repeated network fetches */
+  private readonly missingFileCache = new Set<string>();
+  /** Deduplicates in-flight file fetches */
+  private readonly inFlightFetches = new Map<string, Promise<ParsedFile | null>>();
+  /** Maps an import line number in the current file to its resolved filePath */
+  private readonly resolvedImportPaths = new Map<string, string>();
+
+  private currentLocation: SourceLocation | null = null;
+  private currentParsedFile: ParsedFile | null = null;
+  private currentSourceRoot = '';
+
+  constructor(
+    analyzers: LanguageAnalyzer[],
+    adapters: CodeHostAdapter[],
+    fetcher: FileFetcher,
+    options: IndexManagerOptions = {},
+  ) {
+    this.analyzers = analyzers;
+    this.adapters = adapters;
+    this.fetcher = fetcher;
+    this.maxCachedFiles = options.maxCachedFiles ?? 150;
+    this.concurrency = options.concurrency ?? 6;
+  }
+
+  getAnalyzerForFile(filePath: string): LanguageAnalyzer | null {
+    return this.analyzers.find((a) => a.matchesFile(filePath)) ?? null;
+  }
+
+  getAdapterForUrl(url: string): CodeHostAdapter | null {
+    return this.adapters.find((a) => a.matchesUrl(url)) ?? null;
+  }
+
+  getAdapterById(hostId: string): CodeHostAdapter | null {
+    return this.adapters.find((a) => a.id === hostId) ?? null;
+  }
+
+  getCurrentParsedFile(): ParsedFile | null {
+    return this.currentParsedFile;
+  }
+
+  getCurrentLocation(): SourceLocation | null {
+    return this.currentLocation;
+  }
+
+  getCurrentSourceRoot(): string {
+    return this.currentSourceRoot;
+  }
+
+  private buildCacheKey(loc: SourceLocation): string {
+    const cleanPath = loc.filePath.replace(/^\/+/, '');
+    return `${loc.host}:${loc.owner}/${loc.repo}@${loc.ref}:${cleanPath}`;
+  }
+
+  private buildImportResolutionKey(loc: SourceLocation, impLine: number): string {
+    return `${this.buildCacheKey(loc)}#importL${impLine}`;
+  }
+
+  private cacheParsedFile(key: string, parsed: ParsedFile): void {
+    if (this.parsedFileCache.has(key)) {
+      this.parsedFileCache.delete(key);
+    } else if (this.parsedFileCache.size >= this.maxCachedFiles) {
+      const oldestKey = this.parsedFileCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.parsedFileCache.delete(oldestKey);
+      }
+    }
+    this.parsedFileCache.set(key, parsed);
+  }
+
+  /**
+   * Parses the currently viewed file and prefetches + indexes ONLY the files
+   * directly imported by this file.
+   */
+  async indexCurrentFile(location: SourceLocation, content: string): Promise<ParsedFile | null> {
+    const analyzer = this.getAnalyzerForFile(location.filePath);
+    if (!analyzer) {
+      return null;
+    }
+
+    this.currentLocation = location;
+    const parsed = analyzer.parseFile(content, location.filePath);
+    this.currentParsedFile = parsed;
+    this.currentSourceRoot = analyzer.inferSourceRoot(location.filePath, parsed.packageName);
+
+    const key = this.buildCacheKey(location);
+    this.cacheParsedFile(key, parsed);
+
+    // Filter to project-eligible direct imports (skip JDK standard libraries and package wildcards)
+    const directImports = parsed.imports.filter(
+      (imp) => !analyzer.isExternalStandardImport(imp, parsed.packageName) && (!imp.isWildcard || imp.isStatic),
+    );
+
+    // Prefetch and parse direct imports with bounded concurrency
+    const queue = [...directImports];
+    const workers: Promise<void>[] = [];
+    const workerCount = Math.min(this.concurrency, queue.length);
+
+    for (let i = 0; i < workerCount; i++) {
+      workers.push(
+        (async () => {
+          while (queue.length > 0) {
+            const imp = queue.shift();
+            if (!imp) break;
+            await this.resolveAndIndexImport(location, imp, analyzer, this.currentSourceRoot);
+          }
+        })(),
+      );
+    }
+
+    await Promise.all(workers);
+    return parsed;
+  }
+
+  private async resolveAndIndexImport(
+    baseLocation: SourceLocation,
+    imp: ImportDeclaration,
+    analyzer: LanguageAnalyzer,
+    sourceRoot: string,
+  ): Promise<ParsedFile | null> {
+    const candidates = analyzer.resolveImportCandidatePaths(imp, sourceRoot);
+    for (const candidatePath of candidates) {
+      const targetLoc: SourceLocation = {
+        ...baseLocation,
+        filePath: candidatePath,
+        line: undefined,
+      };
+      const parsed = await this.fetchAndParseFile(targetLoc, analyzer);
+      if (parsed) {
+        this.resolvedImportPaths.set(
+          this.buildImportResolutionKey(baseLocation, imp.line),
+          candidatePath,
+        );
+        return parsed;
+      }
+    }
+    return null;
+  }
+
+  async fetchAndParseFile(
+    location: SourceLocation,
+    analyzer?: LanguageAnalyzer,
+  ): Promise<ParsedFile | null> {
+    const key = this.buildCacheKey(location);
+    const cached = this.parsedFileCache.get(key);
+    if (cached) {
+      return cached;
+    }
+    if (this.missingFileCache.has(key)) {
+      return null;
+    }
+
+    const existingPromise = this.inFlightFetches.get(key);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const effectiveAnalyzer = analyzer ?? this.getAnalyzerForFile(location.filePath);
+    if (!effectiveAnalyzer) {
+      return null;
+    }
+
+    const promise = (async () => {
+      try {
+        const rawContent = await this.fetcher(location);
+        if (rawContent === null) {
+          this.missingFileCache.add(key);
+          return null;
+        }
+        const parsed = effectiveAnalyzer.parseFile(rawContent, location.filePath);
+        this.cacheParsedFile(key, parsed);
+        return parsed;
+      } catch {
+        this.missingFileCache.add(key);
+        return null;
+      } finally {
+        this.inFlightFetches.delete(key);
+      }
+    })();
+
+    this.inFlightFetches.set(key, promise);
+    return promise;
+  }
+
+  /**
+   * Resolves a clicked or hovered token in the current file to its target
+   * definition (either in the current file or an imported/same-package file).
+   */
+  async resolveTokenNavigation(context: TokenContext): Promise<NavigationTarget | null> {
+    if (!this.currentLocation || !this.currentParsedFile) {
+      return null;
+    }
+
+    const location = this.currentLocation;
+    const currentFile = this.currentParsedFile;
+    const analyzer = this.getAnalyzerForFile(location.filePath);
+    const adapter = this.getAdapterById(location.host);
+    if (!analyzer || !adapter || context.isPackageLine) {
+      return null;
+    }
+
+    // 1. Clicking on an `import` line
+    if (context.isImportLine) {
+      return this.resolveImportLineNavigation(context, location, currentFile, analyzer, adapter);
+    }
+
+    // 2. Clicking on `super`
+    if (context.token === 'super') {
+      const enclosingType = this.findEnclosingType(currentFile, context.line);
+      const superTypeName = enclosingType?.superTypes?.[0];
+      if (superTypeName) {
+        return this.resolveTypeTarget(
+          superTypeName,
+          context.isMethodCall,
+          location,
+          currentFile,
+          analyzer,
+          adapter,
+          context.argCount,
+        );
+      }
+      return null;
+    }
+
+    // 2b. Clicking on `this(...)` constructor delegation call
+    if (context.token === 'this' && context.isMethodCall && !context.isDotAccess) {
+      const enclosingType = this.findEnclosingType(currentFile, context.line);
+      if (enclosingType) {
+        const ctors = currentFile.symbols.filter(
+          (s) => s.kind === 'constructor' && s.name === enclosingType.name,
+        );
+        const matchedCtor =
+          (context.argCount !== undefined
+            ? ctors.find(
+                (c) =>
+                  c.parameters?.length === context.argCount &&
+                  !(c.line <= context.line && (c.endLine === undefined || c.endLine >= context.line)),
+              ) ?? ctors.find((c) => c.parameters?.length === context.argCount)
+            : undefined) ??
+          ctors.find(
+            (c) => !(c.line <= context.line && (c.endLine === undefined || c.endLine >= context.line)),
+          ) ??
+          ctors[0];
+        if (matchedCtor) {
+          return this.createNavigationTarget(
+            adapter,
+            location,
+            currentFile.filePath,
+            matchedCtor.line,
+            matchedCtor.name,
+            matchedCtor.kind,
+          );
+        }
+      }
+      return null;
+    }
+
+    // 3. Qualified reference: e.g. `userService.findUser()`, `UserUtils.format()`, `this.field`, `super.method()`
+    if (context.qualifier) {
+      return this.resolveQualifiedNavigation(
+        context,
+        location,
+        currentFile,
+        analyzer,
+        adapter,
+      );
+    }
+
+    if (context.isDotAccess) {
+      return null;
+    }
+
+    // 4. Unqualified reference
+    return this.resolveUnqualifiedNavigation(context, location, currentFile, analyzer, adapter);
+  }
+
+  private async resolveImportLineNavigation(
+    context: TokenContext,
+    location: SourceLocation,
+    currentFile: ParsedFile,
+    analyzer: LanguageAnalyzer,
+    adapter: CodeHostAdapter,
+  ): Promise<NavigationTarget | null> {
+    const imp = currentFile.imports.find((i) => i.line === context.line);
+    if (!imp || analyzer.isExternalStandardImport(imp, currentFile.packageName)) {
+      return null;
+    }
+    if (imp.isWildcard && !imp.isStatic) {
+      return null;
+    }
+
+    const importKey = this.buildImportResolutionKey(location, imp.line);
+    let targetPath = this.resolvedImportPaths.get(importKey);
+    let parsedTarget: ParsedFile | null = null;
+
+    if (targetPath) {
+      parsedTarget =
+        this.parsedFileCache.get(this.buildCacheKey({ ...location, filePath: targetPath })) ?? null;
+    } else {
+      parsedTarget = await this.resolveAndIndexImport(
+        location,
+        imp,
+        analyzer,
+        this.currentSourceRoot,
+      );
+      targetPath = parsedTarget?.filePath;
+    }
+
+    if (!targetPath) {
+      const candidates = analyzer.resolveImportCandidatePaths(imp, this.currentSourceRoot);
+      if (candidates.length === 0) return null;
+      targetPath = candidates[0];
+    }
+
+    // Find specific symbol line inside the imported file
+    let targetLine = 1;
+    let symbolKind: NavigationTarget['symbolKind'] = 'file';
+    let symbolName = imp.memberName && imp.memberName !== '*' ? imp.memberName : imp.typeName;
+
+    if (parsedTarget) {
+      if (imp.isStatic && imp.memberName && imp.memberName !== '*') {
+        const memberSym = parsedTarget.symbols.find((s) => s.name === imp.memberName);
+        if (memberSym) {
+          targetLine = memberSym.line;
+          symbolKind = memberSym.kind;
+          symbolName = memberSym.name;
+        }
+      } else {
+        const clickedSym = parsedTarget.symbols.find((s) => s.name === context.token);
+        const typeSym =
+          clickedSym ?? parsedTarget.symbols.find((s) => s.name === imp.typeName) ?? parsedTarget.symbols[0];
+        if (typeSym) {
+          targetLine = typeSym.line;
+          symbolKind = typeSym.kind;
+          symbolName = typeSym.name;
+        }
+      }
+    }
+
+    return this.createNavigationTarget(
+      adapter,
+      location,
+      targetPath,
+      targetLine,
+      symbolName,
+      symbolKind,
+    );
+  }
+
+  private async resolveQualifiedNavigation(
+    context: TokenContext,
+    location: SourceLocation,
+    currentFile: ParsedFile,
+    analyzer: LanguageAnalyzer,
+    adapter: CodeHostAdapter,
+  ): Promise<NavigationTarget | null> {
+    const qualifier = context.qualifier!;
+    const memberName = context.token;
+
+    // Case 3a: `this.member`
+    if (qualifier === 'this') {
+      const enclosingType = this.findEnclosingType(currentFile, context.line);
+      const localMember = this.findMemberInParsedFile(
+        currentFile,
+        memberName,
+        context.isMethodCall,
+        enclosingType?.name,
+        context.argCount,
+        context.line,
+      );
+      if (localMember) {
+        return this.createNavigationTarget(
+          adapter,
+          location,
+          currentFile.filePath,
+          localMember.line,
+          localMember.name,
+          localMember.kind,
+        );
+      }
+      if (enclosingType?.superTypes) {
+        for (const superType of enclosingType.superTypes) {
+          const superTarget = await this.findMemberInTypeName(
+            superType,
+            memberName,
+            context.isMethodCall,
+            location,
+            currentFile,
+            analyzer,
+            adapter,
+            new Set<string>(),
+            context.argCount,
+          );
+          if (superTarget) return superTarget;
+        }
+      }
+      return null;
+    }
+
+    // Case 3b: `super.member`
+    if (qualifier === 'super') {
+      const enclosingType = this.findEnclosingType(currentFile, context.line);
+      if (enclosingType?.superTypes) {
+        for (const superType of enclosingType.superTypes) {
+          const superTarget = await this.findMemberInTypeName(
+            superType,
+            memberName,
+            context.isMethodCall,
+            location,
+            currentFile,
+            analyzer,
+            adapter,
+            new Set<string>(),
+            context.argCount,
+          );
+          if (superTarget) return superTarget;
+        }
+      }
+      return null;
+    }
+
+    // Case 3c: `qualifier` is a local variable, parameter, or field in currentFile
+    const receiverType = this.resolveReceiverTypeName(currentFile, qualifier, context.line);
+    if (receiverType) {
+      const memberTarget = await this.findMemberInTypeName(
+        receiverType,
+        memberName,
+        context.isMethodCall,
+        location,
+        currentFile,
+        analyzer,
+        adapter,
+        new Set<string>(),
+        context.argCount,
+      );
+      if (memberTarget) {
+        return memberTarget;
+      }
+    }
+
+    // Case 3d: `qualifier` is itself a Type name (e.g. `UserUtils.format()`, `Filter.Result.DENY`, `Outer.Inner`)
+    return this.findMemberInTypeName(
+      qualifier,
+      memberName,
+      context.isMethodCall,
+      location,
+      currentFile,
+      analyzer,
+      adapter,
+      new Set<string>(),
+      context.argCount,
+    );
+  }
+
+  private async resolveUnqualifiedNavigation(
+    context: TokenContext,
+    location: SourceLocation,
+    currentFile: ParsedFile,
+    analyzer: LanguageAnalyzer,
+    adapter: CodeHostAdapter,
+  ): Promise<NavigationTarget | null> {
+    const token = context.token;
+
+    // Check if preceded by `new ` -> Constructor / Type navigation
+    const beforeToken = context.lineText.slice(0, context.column).trimEnd();
+    const isNewConstruction = /\bnew(?:\s*<[^<>]*>)?$/.test(beforeToken);
+    if (isNewConstruction) {
+      return this.resolveTypeTarget(
+        token,
+        true,
+        location,
+        currentFile,
+        analyzer,
+        adapter,
+        context.argCount,
+      );
+    }
+
+    // 1. If it is a method call `foo(...)`
+    if (context.isMethodCall) {
+      const enclosingType = this.findEnclosingType(currentFile, context.line);
+
+      // 1a. Same-file method or constructor
+      const sameFileMethod = this.findMemberInParsedFile(
+        currentFile,
+        token,
+        true,
+        enclosingType?.name,
+        context.argCount,
+        context.line,
+      );
+      if (sameFileMethod) {
+        return this.createNavigationTarget(
+          adapter,
+          location,
+          currentFile.filePath,
+          sameFileMethod.line,
+          sameFileMethod.name,
+          sameFileMethod.kind,
+        );
+      }
+
+      // 1b. Static imports (`import static pkg.Utils.foo;` or `import static pkg.Utils.*;`)
+      const staticTarget = await this.resolveStaticImportMember(
+        token,
+        true,
+        location,
+        currentFile,
+        analyzer,
+        adapter,
+        context.argCount,
+      );
+      if (staticTarget) {
+        return staticTarget;
+      }
+
+      // 1c. Superclass methods
+      if (enclosingType?.superTypes) {
+        for (const superType of enclosingType.superTypes) {
+          const superMethod = await this.findMemberInTypeName(
+            superType,
+            token,
+            true,
+            location,
+            currentFile,
+            analyzer,
+            adapter,
+            new Set<string>(),
+            context.argCount,
+          );
+          if (superMethod) return superMethod;
+        }
+      }
+
+      return null;
+    }
+
+    // 2. Not a method call: check local variable / method parameter in scope first
+    const scopedVar = this.findScopedVariable(currentFile, token, context.line);
+    if (scopedVar && scopedVar.line !== context.line) {
+      return this.createNavigationTarget(
+        adapter,
+        location,
+        currentFile.filePath,
+        scopedVar.line,
+        scopedVar.name,
+        'field',
+      );
+    }
+
+    // 3. Check same-file symbol (type, field, enum constant, method)
+    const enclosingType = this.findEnclosingType(currentFile, context.line);
+    const sameFileSym =
+      currentFile.symbols.find(
+        (s) => s.name === token && s.parentType === enclosingType?.name && s.kind !== 'method',
+      ) ??
+      currentFile.symbols.find((s) => s.name === token && s.kind !== 'method') ??
+      currentFile.symbols.find((s) => s.name === token);
+
+    if (sameFileSym) {
+      return this.createNavigationTarget(
+        adapter,
+        location,
+        currentFile.filePath,
+        sameFileSym.line,
+        sameFileSym.name,
+        sameFileSym.kind,
+      );
+    }
+
+    // 4. Check static imports (constants/fields)
+    const staticFieldTarget = await this.resolveStaticImportMember(
+      token,
+      false,
+      location,
+      currentFile,
+      analyzer,
+      adapter,
+    );
+    if (staticFieldTarget) {
+      return staticFieldTarget;
+    }
+
+    // 5. Check imported types, wildcard imports, or same-package types
+    const typeTarget = await this.resolveTypeTarget(
+      token,
+      false,
+      location,
+      currentFile,
+      analyzer,
+      adapter,
+    );
+    if (typeTarget) {
+      return typeTarget;
+    }
+
+    // 6. Check inherited fields in superclasses
+    if (enclosingType?.superTypes) {
+      for (const superType of enclosingType.superTypes) {
+        const superField = await this.findMemberInTypeName(
+          superType,
+          token,
+          false,
+          location,
+          currentFile,
+          analyzer,
+          adapter,
+        );
+        if (superField) return superField;
+      }
+    }
+
+    return null;
+  }
+
+  private async resolveTypeTarget(
+    typeName: string,
+    preferConstructor: boolean,
+    location: SourceLocation,
+    currentFile: ParsedFile,
+    analyzer: LanguageAnalyzer,
+    adapter: CodeHostAdapter,
+    argCount?: number,
+  ): Promise<NavigationTarget | null> {
+    const resolvedFile = await this.resolveParsedFileForType(
+      typeName,
+      location,
+      currentFile,
+      analyzer,
+    );
+    if (!resolvedFile) {
+      return null;
+    }
+
+    const simpleTypeName = typeName.includes('.')
+      ? typeName.split('.').pop()!
+      : typeName;
+
+    let sym: SymbolDefinition | undefined;
+    if (preferConstructor) {
+      const ctors = resolvedFile.symbols.filter(
+        (s) => s.kind === 'constructor' && s.name === simpleTypeName,
+      );
+      sym =
+        (argCount !== undefined
+          ? ctors.find((s) => s.parameters?.length === argCount)
+          : undefined) ?? ctors[0];
+    }
+    if (!sym) {
+      sym =
+        resolvedFile.symbols.find(
+          (s) =>
+            s.name === simpleTypeName &&
+            (s.kind === 'class' ||
+              s.kind === 'interface' ||
+              s.kind === 'enum' ||
+              s.kind === 'record' ||
+              s.kind === 'annotation'),
+        ) ?? resolvedFile.symbols[0];
+    }
+
+    const line = sym?.line ?? 1;
+    const kind = sym?.kind ?? 'class';
+    return this.createNavigationTarget(
+      adapter,
+      location,
+      resolvedFile.filePath,
+      line,
+      simpleTypeName,
+      kind,
+    );
+  }
+
+  private async findMemberInTypeName(
+    typeName: string,
+    memberName: string,
+    isMethodCall: boolean,
+    location: SourceLocation,
+    currentFile: ParsedFile,
+    analyzer: LanguageAnalyzer,
+    adapter: CodeHostAdapter,
+    visitedTypes = new Set<string>(),
+    argCount?: number,
+  ): Promise<NavigationTarget | null> {
+    if (visitedTypes.has(typeName)) {
+      return null;
+    }
+    visitedTypes.add(typeName);
+
+    const targetFile = await this.resolveParsedFileForType(
+      typeName,
+      location,
+      currentFile,
+      analyzer,
+    );
+    if (!targetFile) {
+      return null;
+    }
+
+    const preferredParent = typeName.includes('.')
+      ? typeName.split('.').pop()!
+      : typeName;
+
+    const memberSym = this.findMemberInParsedFile(
+      targetFile,
+      memberName,
+      isMethodCall,
+      preferredParent,
+      argCount,
+    );
+    if (memberSym) {
+      return this.createNavigationTarget(
+        adapter,
+        location,
+        targetFile.filePath,
+        memberSym.line,
+        memberSym.name,
+        memberSym.kind,
+      );
+    }
+
+    // Check superTypes of `preferredParent` within `targetFile`
+    const typeSym = targetFile.symbols.find(
+      (s) =>
+        s.name === preferredParent &&
+        (s.kind === 'class' || s.kind === 'interface' || s.kind === 'enum' || s.kind === 'record'),
+    );
+    if (typeSym?.superTypes) {
+      for (const superType of typeSym.superTypes) {
+        const inherited = await this.findMemberInTypeName(
+          superType,
+          memberName,
+          isMethodCall,
+          { ...location, filePath: targetFile.filePath },
+          targetFile,
+          analyzer,
+          adapter,
+          visitedTypes,
+          argCount,
+        );
+        if (inherited) {
+          return inherited;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  private async resolveParsedFileForType(
+    typeName: string,
+    location: SourceLocation,
+    contextFile: ParsedFile,
+    analyzer: LanguageAnalyzer,
+  ): Promise<ParsedFile | null> {
+    const simpleName = typeName.includes('.') ? typeName.split('.').pop()! : typeName;
+    const outerName = typeName.includes('.') ? typeName.split('.')[0] : typeName;
+
+    // 1. Defined in the contextFile itself?
+    const inContext = contextFile.symbols.find(
+      (s) =>
+        (s.name === simpleName || s.name === outerName) &&
+        (s.kind === 'class' ||
+          s.kind === 'interface' ||
+          s.kind === 'enum' ||
+          s.kind === 'record' ||
+          s.kind === 'annotation'),
+    );
+    if (inContext) {
+      return contextFile;
+    }
+
+    const sourceRoot = analyzer.inferSourceRoot(contextFile.filePath, contextFile.packageName);
+
+    // 2. Explicitly imported in contextFile?
+    const explicitImport = contextFile.imports.find(
+      (imp) =>
+        !imp.isStatic &&
+        !imp.isWildcard &&
+        (imp.typeName === typeName ||
+          imp.typeName === outerName ||
+          imp.importedPath.endsWith(`.${typeName}`) ||
+          imp.importedPath.endsWith(`.${outerName}`)),
+    );
+    if (explicitImport) {
+      if (analyzer.isExternalStandardImport(explicitImport, contextFile.packageName)) {
+        return null;
+      }
+      const resolved = await this.resolveAndIndexImport(
+        location,
+        explicitImport,
+        analyzer,
+        sourceRoot,
+      );
+      if (resolved) {
+        return resolved;
+      }
+    }
+
+    // 3. Only probe wildcard / same-package files if `outerName` looks like a type identifier (starts with uppercase)
+    if (!/^[A-Z]/.test(outerName)) {
+      return null;
+    }
+
+    // 4. Check wildcard imports (`import com.example.model.*;`)
+    const wildcardImports = contextFile.imports.filter(
+      (imp) => !imp.isStatic && imp.isWildcard && !analyzer.isExternalStandardImport(imp, contextFile.packageName),
+    );
+    for (const wildImp of wildcardImports) {
+      const syntheticImp: ImportDeclaration = {
+        ...wildImp,
+        importedPath: `${wildImp.packageName}.${outerName}`,
+        typeName: outerName,
+        isWildcard: false,
+      };
+      const resolved = await this.resolveAndIndexImport(
+        location,
+        syntheticImp,
+        analyzer,
+        sourceRoot,
+      );
+      if (resolved) {
+        return resolved;
+      }
+    }
+
+    // 5. Check same-package file in the same directory as `contextFile`
+    const samePkgPath = analyzer.resolveSamePackagePath(outerName, contextFile.filePath);
+    if (samePkgPath !== contextFile.filePath) {
+      const resolvedSamePkg = await this.fetchAndParseFile(
+        { ...location, filePath: samePkgPath, line: undefined },
+        analyzer,
+      );
+      if (resolvedSamePkg) {
+        return resolvedSamePkg;
+      }
+    }
+
+    return null;
+  }
+
+  private async resolveStaticImportMember(
+    memberName: string,
+    isMethodCall: boolean,
+    location: SourceLocation,
+    currentFile: ParsedFile,
+    analyzer: LanguageAnalyzer,
+    adapter: CodeHostAdapter,
+    argCount?: number,
+  ): Promise<NavigationTarget | null> {
+    const sourceRoot = analyzer.inferSourceRoot(currentFile.filePath, currentFile.packageName);
+    const staticImports = currentFile.imports.filter(
+      (imp) => imp.isStatic && !analyzer.isExternalStandardImport(imp, currentFile.packageName),
+    );
+
+    for (const imp of staticImports) {
+      if (!imp.isWildcard && imp.memberName !== memberName) {
+        continue;
+      }
+      const targetFile = await this.resolveAndIndexImport(location, imp, analyzer, sourceRoot);
+      if (!targetFile) continue;
+
+      const sym = this.findMemberInParsedFile(
+        targetFile,
+        memberName,
+        isMethodCall,
+        imp.typeName,
+        argCount,
+      );
+      if (sym) {
+        return this.createNavigationTarget(
+          adapter,
+          location,
+          targetFile.filePath,
+          sym.line,
+          sym.name,
+          sym.kind,
+        );
+      }
+    }
+
+    return null;
+  }
+
+  private findMemberInParsedFile(
+    file: ParsedFile,
+    memberName: string,
+    isMethodCall: boolean,
+    preferredParentType?: string,
+    argCount?: number,
+    callLine?: number,
+  ): SymbolDefinition | undefined {
+    const candidates = file.symbols.filter((s) => s.name === memberName);
+    if (candidates.length === 0) return undefined;
+
+    if (isMethodCall) {
+      const methods = candidates.filter((s) => s.kind === 'method');
+      if (methods.length > 0) {
+        const isNotEnclosingCall = (s: SymbolDefinition) =>
+          callLine === undefined ||
+          s.line === callLine ||
+          !(s.line < callLine && (s.endLine === undefined || s.endLine >= callLine));
+
+        const parentMatches = preferredParentType
+          ? methods.filter((s) => s.parentType === preferredParentType)
+          : methods;
+        const pool = parentMatches.length > 0 ? parentMatches : methods;
+
+        if (argCount !== undefined) {
+          const exactArgAndNotSelf = pool.find(
+            (s) => s.parameters?.length === argCount && isNotEnclosingCall(s),
+          );
+          if (exactArgAndNotSelf) return exactArgAndNotSelf;
+
+          const exactArg = pool.find((s) => s.parameters?.length === argCount);
+          if (exactArg) return exactArg;
+        }
+
+        return pool.find((s) => isNotEnclosingCall(s)) ?? pool[0];
+      }
+
+      return candidates.find((s) => s.kind === 'constructor');
+    }
+
+    return (
+      candidates.find((s) => s.kind !== 'method' && s.parentType === preferredParentType) ??
+      candidates.find((s) => s.kind !== 'method') ??
+      candidates[0]
+    );
+  }
+
+  private findEnclosingType(file: ParsedFile, line: number): SymbolDefinition | undefined {
+    const types = file.symbols.filter(
+      (s) =>
+        (s.kind === 'class' ||
+          s.kind === 'interface' ||
+          s.kind === 'enum' ||
+          s.kind === 'record' ||
+          s.kind === 'annotation') &&
+        s.line <= line &&
+        (s.endLine === undefined || s.endLine >= line),
+    );
+    // Return the innermost enclosing type (the one starting latest before `line`)
+    return types.sort((a, b) => b.line - a.line)[0];
+  }
+
+  private findScopedVariable(file: ParsedFile, name: string, line: number) {
+    const matches = file.variables.filter(
+      (v) => v.name === name && v.line <= line && v.scopeStartLine <= line && v.scopeEndLine >= line,
+    );
+    return matches.sort((a, b) => b.line - a.line)[0];
+  }
+
+  private resolveReceiverTypeName(
+    file: ParsedFile,
+    receiverName: string,
+    line: number,
+  ): string | undefined {
+    // 1. Local variable or method parameter in scope
+    const localVar = this.findScopedVariable(file, receiverName, line);
+    if (localVar) {
+      return localVar.typeName;
+    }
+
+    // 2. Class field in enclosing type (or any type in file)
+    const enclosingType = this.findEnclosingType(file, line);
+    const field =
+      file.symbols.find(
+        (s) => s.kind === 'field' && s.name === receiverName && s.parentType === enclosingType?.name,
+      ) ?? file.symbols.find((s) => s.kind === 'field' && s.name === receiverName);
+
+    return field?.typeName;
+  }
+
+  private createNavigationTarget(
+    adapter: CodeHostAdapter,
+    baseLocation: SourceLocation,
+    targetFilePath: string,
+    targetLine: number,
+    symbolName: string,
+    symbolKind: NavigationTarget['symbolKind'],
+  ): NavigationTarget {
+    const cleanBase = baseLocation.filePath.replace(/^\/+/, '');
+    const cleanTarget = targetFilePath.replace(/^\/+/, '');
+    const isSameFile = cleanBase === cleanTarget;
+
+    const targetLocation: SourceLocation = {
+      ...baseLocation,
+      filePath: cleanTarget,
+      line: targetLine,
+    };
+
+    const url = adapter.buildBlobUrl(targetLocation);
+    const shortFile = cleanTarget.split('/').pop() ?? cleanTarget;
+    const description = isSameFile
+      ? `${symbolName} (line ${targetLine})`
+      : `${shortFile}:${targetLine} (${cleanTarget})`;
+
+    return {
+      location: targetLocation,
+      url,
+      symbolName,
+      symbolKind,
+      description,
+      isSameFile,
+    };
+  }
+}

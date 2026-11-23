@@ -1,0 +1,29 @@
+{
+  "name": "code-hop",
+  "version": "0.1.0",
+  "description": "IDE-like Ctrl+Click code navigation for GitHub, GitLab, and Bitbucket",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "postinstall": "wxt prepare",
+    "dev": "wxt -b firefox",
+    "dev:chrome": "wxt",
+    "dev:brave": "wxt -b brave",
+    "build": "wxt build -b firefox",
+    "build:chrome": "wxt build",
+    "build:all": "wxt build -b firefox && wxt build",
+    "zip": "wxt zip -b firefox",
+    "zip:chrome": "wxt zip",
+    "compile": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^18.19.0",
+    "jsdom": "^24.0.0",
+    "typescript": "^5.4.5",
+    "vitest": "^1.6.0",
+    "wxt": "^0.19.29"
+  }
+}
