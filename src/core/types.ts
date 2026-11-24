@@ -91,6 +91,12 @@ export interface LanguageAnalyzer {
   resolveImportCandidatePaths(imp: ImportDeclaration, sourceRoot: string): string[];
   resolveSamePackagePath(typeName: string, currentFilePath: string): string;
   isExternalStandardImport(imp: ImportDeclaration, currentPackage?: string): boolean;
+  isLikelyProjectImport?(imp: ImportDeclaration, currentPackage?: string): boolean;
+  isBuiltinType?(typeName: string): boolean;
+  discoverAdditionalSourceRoots?(
+    sourceRoot: string,
+    fetchFile: (repoFilePath: string) => Promise<string | null>,
+  ): Promise<string[]>;
   extractTokenContext(lineText: string, column: number, lineNumber: number): TokenContext | null;
 }
 

@@ -24,6 +24,7 @@ export class NavigationController {
   private lastIndexedUrl = '';
   private indexingPromise: Promise<boolean> | null = null;
   private hoverRequestId = 0;
+  private lastHoverKey = '';
 
   private readonly boundMouseMove: (e: MouseEvent) => void;
   private readonly boundMouseDown: (e: MouseEvent) => void;
@@ -76,7 +77,10 @@ export class NavigationController {
     this.boundMouseDown = (e) => this.handleMouseDown(e);
     this.boundClick = (e) => void this.handleClick(e);
     this.boundKeyUp = (e) => this.handleKeyUp(e);
-    this.boundBlur = () => this.clearActiveHighlight();
+    this.boundBlur = () => {
+      this.lastHoverKey = '';
+      this.clearActiveHighlight();
+    };
   }
 
   start(): void {
@@ -134,6 +138,7 @@ export class NavigationController {
     }
 
     this.lastIndexedUrl = urlWithoutHash;
+    this.lastHoverKey = '';
     this.indexingPromise = (async () => {
       try {
         await this.indexManager.indexCurrentFile(location, content);
@@ -246,6 +251,7 @@ export class NavigationController {
 
   private handleKeyUp(event: KeyboardEvent): void {
     if (event.key === 'Control' || event.key === 'Meta') {
+      this.lastHoverKey = '';
       this.clearActiveHighlight();
     }
   }
@@ -264,8 +270,17 @@ export class NavigationController {
 
   async handleMouseMove(event: MouseEvent): Promise<void> {
     if (!event.ctrlKey && !event.metaKey) {
+      this.lastHoverKey = '';
       if (this.activeElement || this.activeTarget) {
         this.clearActiveHighlight();
+      }
+      return;
+    }
+
+    const hoverKey = this.getHoverTokenKeySync(event);
+    if (hoverKey && hoverKey === this.lastHoverKey) {
+      if (this.activeTarget) {
+        this.showTooltip(this.activeTarget.description, event.clientX, event.clientY);
       }
       return;
     }
@@ -275,6 +290,8 @@ export class NavigationController {
     if (requestId !== this.hoverRequestId) {
       return;
     }
+
+    this.lastHoverKey = hoverKey;
 
     if (!resolved) {
       this.clearActiveHighlight();
@@ -321,6 +338,32 @@ export class NavigationController {
     this.clearActiveHighlight();
     this.navigateCallback(resolved.target.url, resolved.target);
     return true;
+  }
+
+  private getHoverTokenKeySync(event: MouseEvent): string {
+    const location = this.indexManager.getCurrentLocation();
+    const parsedFile = this.indexManager.getCurrentParsedFile();
+    if (!location || !parsedFile) {
+      return '';
+    }
+
+    const adapter = this.indexManager.getAdapterById(location.host);
+    const analyzer = this.indexManager.getAnalyzerForFile(location.filePath);
+    if (!adapter || !analyzer) {
+      return '';
+    }
+
+    const pos = resolveCodePositionFromMouseEvent(event, this.doc, adapter, parsedFile.lines);
+    if (!pos) {
+      return '';
+    }
+
+    const tokenCtx = analyzer.extractTokenContext(pos.lineText, pos.column, pos.lineNumber);
+    if (!tokenCtx) {
+      return '';
+    }
+
+    return `${pos.lineNumber}:${tokenCtx.column}:${tokenCtx.token}`;
   }
 
   private hasTokenAtMouseEventSync(event: MouseEvent): boolean {

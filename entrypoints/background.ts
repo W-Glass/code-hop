@@ -9,7 +9,10 @@ export interface FetchRawFileResponse {
 }
 
 const rawFileCache = new Map<string, string | null>();
+const inFlightRequests = new Map<string, Promise<FetchRawFileResponse>>();
 const MAX_RAW_CACHE_SIZE = 200;
+const DEFAULT_BACKOFF_MS = 30_000;
+let backoffUntil = 0;
 
 function setCachedRawFile(url: string, content: string | null): void {
   if (rawFileCache.has(url)) {
@@ -21,6 +24,17 @@ function setCachedRawFile(url: string, content: string | null): void {
     }
   }
   rawFileCache.set(url, content);
+}
+
+function parseRetryAfterMs(headerValue: string | null): number {
+  if (!headerValue) {
+    return DEFAULT_BACKOFF_MS;
+  }
+  const seconds = Number(headerValue);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(seconds * 1000, 120_000);
+  }
+  return DEFAULT_BACKOFF_MS;
 }
 
 export default defineBackground(() => {
@@ -40,10 +54,25 @@ export default defineBackground(() => {
         return Promise.resolve({ ok: cached !== null, content: cached });
       }
 
-      return fetch(url, { credentials: 'same-origin' })
+      if (Date.now() < backoffUntil) {
+        return Promise.resolve({ ok: false, content: null });
+      }
+
+      const existing = inFlightRequests.get(url);
+      if (existing) {
+        return existing;
+      }
+
+      const request = fetch(url, { credentials: 'same-origin' })
         .then(async (res): Promise<FetchRawFileResponse> => {
+          if (res.status === 429 || res.status >= 500) {
+            backoffUntil = Date.now() + parseRetryAfterMs(res.headers.get('retry-after'));
+            return { ok: false, content: null };
+          }
           if (!res.ok) {
-            setCachedRawFile(url, null);
+            if (res.status === 404 || res.status === 403) {
+              setCachedRawFile(url, null);
+            }
             return { ok: false, content: null };
           }
           const text = await res.text();
@@ -52,7 +81,13 @@ export default defineBackground(() => {
         })
         .catch((): FetchRawFileResponse => {
           return { ok: false, content: null };
+        })
+        .finally(() => {
+          inFlightRequests.delete(url);
         });
+
+      inFlightRequests.set(url, request);
+      return request;
     },
   );
 });

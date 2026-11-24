@@ -5,6 +5,7 @@ import {
   TokenContext,
 } from '../../core/types';
 import { parseJavaFile, sanitizeJavaSource } from './javaParser';
+import { discoverJavaAdditionalSourceRoots } from './javaModuleDiscovery';
 
 const JAVA_KEYWORDS = new Set([
   'abstract', 'assert', 'boolean', 'break', 'byte', 'case', 'catch', 'char',
@@ -26,6 +27,26 @@ const JDK_PREFIXES = [
   'org.w3c.dom',
   'org.xml.sax',
 ];
+
+const REVERSE_DOMAIN_TLDS = new Set([
+  'com', 'org', 'net', 'io', 'edu', 'gov', 'dev', 'app',
+  'co', 'uk', 'de', 'fr', 'jp', 'cn', 'au', 'ca', 'me', 'info', 'biz',
+]);
+
+const JAVA_LANG_TYPES = new Set([
+  'Object', 'String', 'StringBuilder', 'StringBuffer', 'CharSequence',
+  'Boolean', 'Byte', 'Short', 'Integer', 'Long', 'Float', 'Double', 'Character', 'Void', 'Number',
+  'Class', 'System', 'Math', 'StrictMath', 'Runtime', 'Process', 'ClassLoader', 'Package',
+  'Thread', 'Runnable', 'ThreadLocal', 'InheritableThreadLocal', 'StackTraceElement',
+  'Comparable', 'Iterable', 'Cloneable', 'AutoCloseable', 'Readable', 'Appendable',
+  'Enum', 'Record', 'Throwable', 'Exception', 'RuntimeException', 'Error',
+  'AssertionError', 'OutOfMemoryError', 'StackOverflowError',
+  'IllegalArgumentException', 'IllegalStateException', 'NullPointerException',
+  'UnsupportedOperationException', 'IndexOutOfBoundsException', 'ArrayIndexOutOfBoundsException',
+  'StringIndexOutOfBoundsException', 'ClassCastException', 'ClassNotFoundException',
+  'IllegalAccessException', 'InterruptedException', 'NumberFormatException',
+  'Override', 'Deprecated', 'SuppressWarnings', 'FunctionalInterface', 'SafeVarargs',
+]);
 
 function joinRepoPath(root: string, relativePath: string): string {
   const cleanRoot = root.replace(/^\/+|\/+$/g, '');
@@ -206,6 +227,40 @@ export class JavaAnalyzer implements LanguageAnalyzer {
       }
     }
     return false;
+  }
+
+  isLikelyProjectImport(imp: ImportDeclaration, currentPackage?: string): boolean {
+    if (this.isExternalStandardImport(imp, currentPackage)) {
+      return false;
+    }
+    if (!currentPackage || !imp.packageName) {
+      return true;
+    }
+
+    const segments = currentPackage.split('.').filter(Boolean);
+    if (segments.length === 0) {
+      return true;
+    }
+
+    const prefixLength =
+      segments.length >= 2 && REVERSE_DOMAIN_TLDS.has(segments[0].toLowerCase()) ? 2 : 1;
+    const projectPrefix = segments.slice(0, prefixLength).join('.');
+
+    return (
+      imp.packageName === projectPrefix ||
+      imp.packageName.startsWith(`${projectPrefix}.`)
+    );
+  }
+
+  isBuiltinType(typeName: string): boolean {
+    return JAVA_LANG_TYPES.has(typeName);
+  }
+
+  discoverAdditionalSourceRoots(
+    sourceRoot: string,
+    fetchFile: (repoFilePath: string) => Promise<string | null>,
+  ): Promise<string[]> {
+    return discoverJavaAdditionalSourceRoots(sourceRoot, fetchFile);
   }
 
   extractTokenContext(lineText: string, column: number, lineNumber: number): TokenContext | null {

@@ -306,4 +306,70 @@ describe('NavigationController (GitHub DOM integration)', () => {
 
     controller.stop();
   });
+
+  it('does not highlight or navigate when Ctrl+Hovering or Ctrl+Clicking an external import not in the repo', async () => {
+    const sourceWithExternal = [
+      'package com.acme.web;',
+      'import org.slf4j.Logger;',
+      'public class CheckoutController {}',
+    ].join('\n');
+
+    const textarea = document.createElement('textarea');
+    textarea.id = 'read-only-cursor-text-area';
+    textarea.value = sourceWithExternal;
+    document.body.appendChild(textarea);
+
+    const container = document.createElement('div');
+    container.className = 'react-code-lines';
+
+    const line2 = document.createElement('div');
+    line2.id = 'LC2';
+    line2.className = 'react-code-line-contents';
+    line2.innerHTML =
+      '<span class="pl-k">import</span> <span class="pl-smi">org.slf4j.</span><span class="pl-smi" id="ext-logger">Logger</span>;';
+    container.appendChild(line2);
+    document.body.appendChild(container);
+
+    const fetcher = vi.fn(async () => null);
+    const navigatedUrls: string[] = [];
+    const indexManager = new IndexManager([javaAnalyzer], [githubAdapter], fetcher);
+    const controller = new NavigationController(
+      indexManager,
+      document,
+      window,
+      (url) => navigatedUrls.push(url),
+    );
+    controller.start();
+
+    const loggerSpan = document.getElementById('ext-logger')!;
+
+    const moveEvent = new MouseEvent('mousemove', {
+      bubbles: true,
+      cancelable: true,
+      ctrlKey: true,
+      clientX: 100,
+      clientY: 120,
+    });
+    Object.defineProperty(moveEvent, 'target', { value: loggerSpan });
+    await controller.handleMouseMove(moveEvent);
+
+    expect(loggerSpan.classList.contains('code-hop-active-token')).toBe(false);
+    expect(document.getElementById('code-hop-tooltip')?.style.display).not.toBe('block');
+
+    const clickEvent = new MouseEvent('click', {
+      bubbles: true,
+      cancelable: true,
+      ctrlKey: true,
+      button: 0,
+      clientX: 100,
+      clientY: 120,
+    });
+    Object.defineProperty(clickEvent, 'target', { value: loggerSpan });
+    const handled = await controller.handleClick(clickEvent);
+
+    expect(handled).toBe(false);
+    expect(navigatedUrls).toEqual([]);
+
+    controller.stop();
+  });
 });

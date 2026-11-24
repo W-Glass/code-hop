@@ -30,6 +30,16 @@ export class IndexManager {
   private readonly inFlightFetches = new Map<string, Promise<ParsedFile | null>>();
   /** Maps an import line number in the current file to its resolved filePath */
   private readonly resolvedImportPaths = new Map<string, string>();
+  /** Caches raw auxiliary files (such as build.gradle / pom.xml) */
+  private readonly rawAuxFileCache = new Map<string, string | null>();
+  /** Deduplicates in-flight auxiliary file fetches */
+  private readonly inFlightAuxFetches = new Map<string, Promise<string | null>>();
+  /** Caches discovered sibling module source roots per repo + analyzer + primary source root */
+  private readonly additionalSourceRootsCache = new Map<string, string[]>();
+  /** Deduplicates in-flight sibling module discovery */
+  private readonly inFlightRootDiscovery = new Map<string, Promise<string[]>>();
+  /** Remembers which source root resolved a given package name within a repo */
+  private readonly packageRootHintCache = new Map<string, string>();
 
   private currentLocation: SourceLocation | null = null;
   private currentParsedFile: ParsedFile | null = null;
@@ -45,7 +55,7 @@ export class IndexManager {
     this.adapters = adapters;
     this.fetcher = fetcher;
     this.maxCachedFiles = options.maxCachedFiles ?? 150;
-    this.concurrency = options.concurrency ?? 6;
+    this.concurrency = options.concurrency ?? 3;
   }
 
   getAnalyzerForFile(filePath: string): LanguageAnalyzer | null {
@@ -72,9 +82,13 @@ export class IndexManager {
     return this.currentSourceRoot;
   }
 
+  private buildRepoKey(loc: SourceLocation): string {
+    return `${loc.host}:${loc.owner}/${loc.repo}@${loc.ref}`;
+  }
+
   private buildCacheKey(loc: SourceLocation): string {
     const cleanPath = loc.filePath.replace(/^\/+/, '');
-    return `${loc.host}:${loc.owner}/${loc.repo}@${loc.ref}:${cleanPath}`;
+    return `${this.buildRepoKey(loc)}:${cleanPath}`;
   }
 
   private buildImportResolutionKey(loc: SourceLocation, impLine: number): string {
@@ -111,9 +125,14 @@ export class IndexManager {
     const key = this.buildCacheKey(location);
     this.cacheParsedFile(key, parsed);
 
-    // Filter to project-eligible direct imports (skip JDK standard libraries and package wildcards)
+    // Filter to likely in-project direct imports (skip JDK/third-party libraries and package wildcards)
     const directImports = parsed.imports.filter(
-      (imp) => !analyzer.isExternalStandardImport(imp, parsed.packageName) && (!imp.isWildcard || imp.isStatic),
+      (imp) =>
+        !analyzer.isExternalStandardImport(imp, parsed.packageName) &&
+        (!imp.isWildcard || imp.isStatic) &&
+        (analyzer.isLikelyProjectImport
+          ? analyzer.isLikelyProjectImport(imp, parsed.packageName)
+          : true),
     );
 
     // Prefetch and parse direct imports with bounded concurrency
@@ -127,7 +146,13 @@ export class IndexManager {
           while (queue.length > 0) {
             const imp = queue.shift();
             if (!imp) break;
-            await this.resolveAndIndexImport(location, imp, analyzer, this.currentSourceRoot);
+            await this.resolveAndIndexImport(
+              location,
+              imp,
+              analyzer,
+              this.currentSourceRoot,
+              parsed.packageName,
+            );
           }
         })(),
       );
@@ -137,28 +162,181 @@ export class IndexManager {
     return parsed;
   }
 
+  private async fetchRawAuxFile(
+    baseLocation: SourceLocation,
+    repoFilePath: string,
+  ): Promise<string | null> {
+    const cleanPath = repoFilePath.replace(/^\/+/, '');
+    const targetLoc: SourceLocation = {
+      ...baseLocation,
+      filePath: cleanPath,
+      line: undefined,
+    };
+    const key = this.buildCacheKey(targetLoc);
+
+    if (this.rawAuxFileCache.has(key)) {
+      return this.rawAuxFileCache.get(key) ?? null;
+    }
+
+    const existing = this.inFlightAuxFetches.get(key);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = (async () => {
+      try {
+        const content = await this.fetcher(targetLoc);
+        this.rawAuxFileCache.set(key, content);
+        return content;
+      } catch {
+        this.rawAuxFileCache.set(key, null);
+        return null;
+      } finally {
+        this.inFlightAuxFetches.delete(key);
+      }
+    })();
+
+    this.inFlightAuxFetches.set(key, promise);
+    return promise;
+  }
+
+  private async getAdditionalSourceRoots(
+    baseLocation: SourceLocation,
+    analyzer: LanguageAnalyzer,
+    sourceRoot: string,
+  ): Promise<string[]> {
+    if (!analyzer.discoverAdditionalSourceRoots) {
+      return [];
+    }
+
+    const key = `${this.buildRepoKey(baseLocation)}:${analyzer.id}:${sourceRoot}`;
+    const cached = this.additionalSourceRootsCache.get(key);
+    if (cached) {
+      return cached;
+    }
+
+    const existing = this.inFlightRootDiscovery.get(key);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = (async () => {
+      try {
+        const roots = await analyzer.discoverAdditionalSourceRoots!(sourceRoot, (repoFilePath) =>
+          this.fetchRawAuxFile(baseLocation, repoFilePath),
+        );
+        this.additionalSourceRootsCache.set(key, roots);
+        return roots;
+      } catch {
+        this.additionalSourceRootsCache.set(key, []);
+        return [];
+      } finally {
+        this.inFlightRootDiscovery.delete(key);
+      }
+    })();
+
+    this.inFlightRootDiscovery.set(key, promise);
+    return promise;
+  }
+
+  private orderAdditionalRootsForImport(
+    additionalRoots: string[],
+    imp: ImportDeclaration,
+  ): string[] {
+    if (additionalRoots.length <= 1 || !imp.packageName) {
+      return additionalRoots;
+    }
+
+    const pkgSegments = new Set(imp.packageName.toLowerCase().split('.').filter(Boolean));
+    const scoreRoot = (root: string): number => {
+      const modulePart = root.replace(/\/src(?:\/.*)?$/, '');
+      const moduleLeaf = modulePart.split('/').pop() ?? modulePart;
+      const tokens = moduleLeaf.toLowerCase().split(/[-_.]+/).filter(Boolean);
+      if (tokens.length === 0) return 0;
+      if (pkgSegments.has(tokens[tokens.length - 1])) return 2;
+      if (tokens.some((t) => pkgSegments.has(t))) return 1;
+      return 0;
+    };
+
+    return additionalRoots
+      .map((root, index) => ({ root, index, score: scoreRoot(root) }))
+      .sort((a, b) => b.score - a.score || a.index - b.index)
+      .map((entry) => entry.root);
+  }
+
   private async resolveAndIndexImport(
     baseLocation: SourceLocation,
     imp: ImportDeclaration,
     analyzer: LanguageAnalyzer,
     sourceRoot: string,
+    contextPackage?: string,
   ): Promise<ParsedFile | null> {
-    const candidates = analyzer.resolveImportCandidatePaths(imp, sourceRoot);
-    for (const candidatePath of candidates) {
-      const targetLoc: SourceLocation = {
-        ...baseLocation,
-        filePath: candidatePath,
-        line: undefined,
-      };
-      const parsed = await this.fetchAndParseFile(targetLoc, analyzer);
-      if (parsed) {
-        this.resolvedImportPaths.set(
-          this.buildImportResolutionKey(baseLocation, imp.line),
-          candidatePath,
-        );
-        return parsed;
+    const triedPaths = new Set<string>();
+    const repoKey = this.buildRepoKey(baseLocation);
+    const pkgHintKey = imp.packageName ? `${repoKey}:${imp.packageName}` : null;
+
+    const tryResolveInRoot = async (root: string): Promise<ParsedFile | null> => {
+      const candidates = analyzer.resolveImportCandidatePaths(imp, root);
+      for (const candidatePath of candidates) {
+        if (triedPaths.has(candidatePath)) {
+          continue;
+        }
+        triedPaths.add(candidatePath);
+        const targetLoc: SourceLocation = {
+          ...baseLocation,
+          filePath: candidatePath,
+          line: undefined,
+        };
+        const parsed = await this.fetchAndParseFile(targetLoc, analyzer);
+        if (parsed) {
+          this.resolvedImportPaths.set(
+            this.buildImportResolutionKey(baseLocation, imp.line),
+            candidatePath,
+          );
+          if (pkgHintKey) {
+            this.packageRootHintCache.set(pkgHintKey, root);
+          }
+          return parsed;
+        }
+      }
+      return null;
+    };
+
+    // 1. If a previous import from the same package resolved in a sibling root, try it first
+    const hintRoot = pkgHintKey ? this.packageRootHintCache.get(pkgHintKey) : undefined;
+    if (hintRoot && hintRoot !== sourceRoot) {
+      const fromHint = await tryResolveInRoot(hintRoot);
+      if (fromHint) {
+        return fromHint;
       }
     }
+
+    // 2. Try the current module's primary source root
+    const fromPrimary = await tryResolveInRoot(sourceRoot);
+    if (fromPrimary) {
+      return fromPrimary;
+    }
+
+    // 3. For likely in-project imports, probe discovered sibling module source roots
+    const isLikelyProject = analyzer.isLikelyProjectImport
+      ? analyzer.isLikelyProjectImport(imp, contextPackage)
+      : true;
+    if (!isLikelyProject) {
+      return null;
+    }
+
+    const additionalRoots = await this.getAdditionalSourceRoots(baseLocation, analyzer, sourceRoot);
+    const orderedRoots = this.orderAdditionalRootsForImport(additionalRoots, imp);
+    for (const extraRoot of orderedRoots) {
+      if (extraRoot === sourceRoot || extraRoot === hintRoot) {
+        continue;
+      }
+      const fromExtra = await tryResolveInRoot(extraRoot);
+      if (fromExtra) {
+        return fromExtra;
+      }
+    }
+
     return null;
   }
 
@@ -327,14 +505,13 @@ export class IndexManager {
         imp,
         analyzer,
         this.currentSourceRoot,
+        currentFile.packageName,
       );
       targetPath = parsedTarget?.filePath;
     }
 
     if (!targetPath) {
-      const candidates = analyzer.resolveImportCandidatePaths(imp, this.currentSourceRoot);
-      if (candidates.length === 0) return null;
-      targetPath = candidates[0];
+      return null;
     }
 
     // Find specific symbol line inside the imported file
@@ -816,14 +993,15 @@ export class IndexManager {
         explicitImport,
         analyzer,
         sourceRoot,
+        contextFile.packageName,
       );
       if (resolved) {
         return resolved;
       }
     }
 
-    // 3. Only probe wildcard / same-package files if `outerName` looks like a type identifier (starts with uppercase)
-    if (!/^[A-Z]/.test(outerName)) {
+    // 3. Only probe wildcard / same-package files if `outerName` looks like a non-builtin type identifier
+    if (!/^[A-Z]/.test(outerName) || analyzer.isBuiltinType?.(outerName)) {
       return null;
     }
 
@@ -843,6 +1021,7 @@ export class IndexManager {
         syntheticImp,
         analyzer,
         sourceRoot,
+        contextFile.packageName,
       );
       if (resolved) {
         return resolved;
@@ -882,7 +1061,13 @@ export class IndexManager {
       if (!imp.isWildcard && imp.memberName !== memberName) {
         continue;
       }
-      const targetFile = await this.resolveAndIndexImport(location, imp, analyzer, sourceRoot);
+      const targetFile = await this.resolveAndIndexImport(
+        location,
+        imp,
+        analyzer,
+        sourceRoot,
+        currentFile.packageName,
+      );
       if (!targetFile) continue;
 
       const sym = this.findMemberInParsedFile(

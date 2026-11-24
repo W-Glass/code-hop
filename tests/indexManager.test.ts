@@ -363,4 +363,258 @@ describe('IndexManager', () => {
       url: 'https://github.com/apache/logging-log4j2/blob/2.x/log4j-core/src/main/java/org/apache/logging/log4j/core/filter/AbstractFilterable.java#L21',
     });
   });
+
+  it('does not prefetch external third-party imports, does not make missing imports clickable, and skips java.lang probes', async () => {
+    const fileWithExternalImports = [
+      'package com.acme.shop;',
+      '',
+      'import com.acme.shop.service.OrderService;',
+      'import com.fasterxml.jackson.databind.ObjectMapper;',
+      'import org.slf4j.Logger;',
+      'import com.acme.shop.missing.OtherModuleClass;',
+      'import com.acme.shop.model.*;',
+      '',
+      'public class ExternalImportsExample {',
+      '  @Override',
+      '  public String toString() {',
+      '    ObjectMapper mapper = null;',
+      '    return "ok";',
+      '  }',
+      '}',
+    ].join('\n');
+
+    const fetchedPaths: string[] = [];
+    const fetcher = vi.fn(async (loc: SourceLocation) => {
+      fetchedPaths.push(loc.filePath);
+      return REPO_FILES[loc.filePath] ?? null;
+    });
+
+    const loc: SourceLocation = {
+      ...baseLoc,
+      filePath: 'src/main/java/com/acme/shop/ExternalImportsExample.java',
+    };
+    const manager = new IndexManager([javaAnalyzer], [githubAdapter], fetcher);
+    await manager.indexCurrentFile(loc, fileWithExternalImports);
+
+    // Prefetch should include same-project imports (com.acme.*), but NOT unrelated third-party packages
+    expect(fetchedPaths).toContain('src/main/java/com/acme/shop/service/OrderService.java');
+    expect(fetchedPaths.some((p) => p.includes('ObjectMapper'))).toBe(false);
+    expect(fetchedPaths.some((p) => p.includes('Logger'))).toBe(false);
+
+    const lines = fileWithExternalImports.split('\n');
+
+    // Ctrl+Hover/Click on third-party import `ObjectMapper` returns null (not clickable, no 404 link)
+    const jacksonCtx = javaAnalyzer.extractTokenContext(
+      lines[3],
+      lines[3].indexOf('ObjectMapper'),
+      4,
+    )!;
+    expect(await manager.resolveTokenNavigation(jacksonCtx)).toBeNull();
+
+    // Ctrl+Hover/Click on missing same-prefix import (e.g. another Maven module) returns null (not clickable)
+    const missingModuleCtx = javaAnalyzer.extractTokenContext(
+      lines[5],
+      lines[5].indexOf('OtherModuleClass'),
+      6,
+    )!;
+    expect(await manager.resolveTokenNavigation(missingModuleCtx)).toBeNull();
+
+    // Hovering built-in java.lang types (`Override`, `String`) should not trigger network probes
+    const fetchCountBeforeBuiltin = fetchedPaths.length;
+    const overrideCtx = javaAnalyzer.extractTokenContext(lines[9], lines[9].indexOf('Override'), 10)!;
+    const stringCtx = javaAnalyzer.extractTokenContext(lines[10], lines[10].indexOf('String'), 11)!;
+    expect(await manager.resolveTokenNavigation(overrideCtx)).toBeNull();
+    expect(await manager.resolveTokenNavigation(stringCtx)).toBeNull();
+    expect(fetchedPaths.length).toBe(fetchCountBeforeBuiltin);
+  });
+
+  it('resolves cross-module imports in a multi-module Gradle repo (Spring Framework style)', async () => {
+    const springFiles: Record<string, string> = {
+      'spring-aop/spring-aop.gradle': [
+        'dependencies {',
+        '  api(project(":spring-beans"))',
+        '  api(project(":spring-core"))',
+        '}',
+      ].join('\n'),
+      'spring-aop/src/main/java/org/springframework/aop/Advisor.java': [
+        'package org.springframework.aop;',
+        'public interface Advisor {}',
+      ].join('\n'),
+      'spring-core/src/main/java/org/springframework/core/BridgeMethodResolver.java': [
+        'package org.springframework.core;',
+        'public abstract class BridgeMethodResolver {',
+        '  public static void findBridgedMethod() {}',
+        '}',
+      ].join('\n'),
+      'spring-core/src/main/java/org/springframework/util/Assert.java': [
+        'package org.springframework.util;',
+        'public abstract class Assert {',
+        '  public static void notNull(Object object, String message) {}',
+        '}',
+      ].join('\n'),
+      'spring-core/src/main/java/org/springframework/util/ClassUtils.java': [
+        'package org.springframework.util;',
+        'public abstract class ClassUtils {',
+        '  public static Class<?> getUserClass(Object instance) { return null; }',
+        '}',
+      ].join('\n'),
+    };
+
+    const aopUtilsSource = [
+      'package org.springframework.aop.support;',
+      '',
+      'import org.springframework.aop.Advisor;',
+      'import org.springframework.core.BridgeMethodResolver;',
+      'import org.springframework.util.Assert;',
+      'import org.springframework.util.ClassUtils;',
+      'import org.jspecify.annotations.Nullable;',
+      '',
+      'public abstract class AopUtils {',
+      '  public static void check(@Nullable Advisor advisor) {',
+      '    Assert.notNull(advisor, "Advisor must not be null");',
+      '    BridgeMethodResolver.findBridgedMethod();',
+      '    ClassUtils.getUserClass(advisor);',
+      '  }',
+      '}',
+    ].join('\n');
+
+    const fetchedPaths: string[] = [];
+    const fetcher = vi.fn(async (loc: SourceLocation) => {
+      fetchedPaths.push(loc.filePath);
+      return springFiles[loc.filePath] ?? null;
+    });
+
+    const loc: SourceLocation = {
+      host: 'github',
+      owner: 'spring-projects',
+      repo: 'spring-framework',
+      ref: 'main',
+      filePath: 'spring-aop/src/main/java/org/springframework/aop/support/AopUtils.java',
+    };
+
+    const manager = new IndexManager([javaAnalyzer], [githubAdapter], fetcher, { concurrency: 1 });
+    await manager.indexCurrentFile(loc, aopUtilsSource);
+
+    const lines = aopUtilsSource.split('\n');
+
+    // 1. Same-module import (`Advisor`) resolves to spring-aop
+    const advisorImportCtx = javaAnalyzer.extractTokenContext(
+      lines[2],
+      lines[2].indexOf('Advisor'),
+      3,
+    )!;
+    expect(await manager.resolveTokenNavigation(advisorImportCtx)).toMatchObject({
+      symbolName: 'Advisor',
+      url: 'https://github.com/spring-projects/spring-framework/blob/main/spring-aop/src/main/java/org/springframework/aop/Advisor.java#L2',
+    });
+
+    // 2. Sibling-module import (`BridgeMethodResolver`) resolves to spring-core
+    const bridgeImportCtx = javaAnalyzer.extractTokenContext(
+      lines[3],
+      lines[3].indexOf('BridgeMethodResolver'),
+      4,
+    )!;
+    expect(await manager.resolveTokenNavigation(bridgeImportCtx)).toMatchObject({
+      symbolName: 'BridgeMethodResolver',
+      url: 'https://github.com/spring-projects/spring-framework/blob/main/spring-core/src/main/java/org/springframework/core/BridgeMethodResolver.java#L2',
+    });
+
+    // 3. Non-matching package name (`org.springframework.util.Assert`) resolves to spring-core and method call jumps to `notNull`
+    const notNullCtx = javaAnalyzer.extractTokenContext(
+      lines[10],
+      lines[10].indexOf('notNull'),
+      11,
+    )!;
+    expect(await manager.resolveTokenNavigation(notNullCtx)).toMatchObject({
+      symbolName: 'notNull',
+      symbolKind: 'method',
+      url: 'https://github.com/spring-projects/spring-framework/blob/main/spring-core/src/main/java/org/springframework/util/Assert.java#L3',
+    });
+
+    // 4. Subsequent import from `org.springframework.util` (`ClassUtils`) uses cached package hint directly without probing spring-aop or spring-beans
+    expect(fetchedPaths).toContain(
+      'spring-core/src/main/java/org/springframework/util/ClassUtils.java',
+    );
+    expect(fetchedPaths).not.toContain(
+      'spring-aop/src/main/java/org/springframework/util/ClassUtils.java',
+    );
+    expect(fetchedPaths).not.toContain(
+      'spring-beans/src/main/java/org/springframework/util/ClassUtils.java',
+    );
+
+    // 5. Build file was only fetched once
+    expect(fetchedPaths.filter((p) => p === 'spring-aop/spring-aop.gradle')).toHaveLength(1);
+
+    // 6. External import (`org.jspecify.annotations.Nullable`) is still not clickable
+    const nullableCtx = javaAnalyzer.extractTokenContext(
+      lines[6],
+      lines[6].indexOf('Nullable'),
+      7,
+    )!;
+    expect(await manager.resolveTokenNavigation(nullableCtx)).toBeNull();
+  });
+
+  it('resolves cross-module imports in a multi-module Maven repo (Log4j2 style)', async () => {
+    const mavenFiles: Record<string, string> = {
+      'pom.xml': `
+        <project>
+          <modules>
+            <module>log4j-api</module>
+            <module>log4j-core</module>
+          </modules>
+        </project>
+      `,
+      'log4j-core/pom.xml': `
+        <project>
+          <dependencies>
+            <dependency>
+              <groupId>org.apache.logging.log4j</groupId>
+              <artifactId>log4j-api</artifactId>
+            </dependency>
+            <dependency>
+              <groupId>org.slf4j</groupId>
+              <artifactId>slf4j-api</artifactId>
+            </dependency>
+          </dependencies>
+        </project>
+      `,
+      'log4j-api/src/main/java/org/apache/logging/log4j/Logger.java': [
+        'package org.apache.logging.log4j;',
+        'public interface Logger {',
+        '  void info(String message);',
+        '}',
+      ].join('\n'),
+    };
+
+    const coreClassSource = [
+      'package org.apache.logging.log4j.core;',
+      'import org.apache.logging.log4j.Logger;',
+      'public class CoreComponent {',
+      '  private Logger logger;',
+      '  public void run() {',
+      '    logger.info("hello");',
+      '  }',
+      '}',
+    ].join('\n');
+
+    const fetcher = vi.fn(async (loc: SourceLocation) => mavenFiles[loc.filePath] ?? null);
+    const loc: SourceLocation = {
+      host: 'github',
+      owner: 'apache',
+      repo: 'logging-log4j2',
+      ref: '2.x',
+      filePath: 'log4j-core/src/main/java/org/apache/logging/log4j/core/CoreComponent.java',
+    };
+
+    const manager = new IndexManager([javaAnalyzer], [githubAdapter], fetcher);
+    await manager.indexCurrentFile(loc, coreClassSource);
+
+    const lines = coreClassSource.split('\n');
+    const infoCallCtx = javaAnalyzer.extractTokenContext(lines[5], lines[5].indexOf('info'), 6)!;
+    expect(await manager.resolveTokenNavigation(infoCallCtx)).toMatchObject({
+      symbolName: 'info',
+      symbolKind: 'method',
+      url: 'https://github.com/apache/logging-log4j2/blob/2.x/log4j-api/src/main/java/org/apache/logging/log4j/Logger.java#L3',
+    });
+  });
 });
