@@ -1,4 +1,11 @@
-import { CodeHostAdapter, SourceLocation } from '../../core/types';
+import {
+  CodeHostAdapter,
+  CodeSearchChunk,
+  CodeSearchFileMatch,
+  CodeSearchResult,
+  HostCodeSearchRequest,
+  SourceLocation,
+} from '../../core/types';
 
 export function extractLineTextFromElement(el: Element): string {
   const rawText = el.textContent ?? '';
@@ -263,6 +270,117 @@ export class GitHubAdapter implements CodeHostAdapter {
       doc.querySelector<HTMLElement>(`.react-file-line[data-line-number="${lineNumber}"]`) ??
       doc.querySelector<HTMLElement>(`#L${lineNumber}`)
     );
+  }
+
+  private formatGitHubSearchQuery(
+    location: SourceLocation,
+    query: string,
+    fileExtension?: string,
+  ): string {
+    const cleanExt = fileExtension?.replace(/^\./, '').trim();
+    const extPart = cleanExt ? ` path:*.${cleanExt}` : '';
+    const trimmed = query.trim();
+
+    // Use GitHub Blackbird regex for `extends Foo` / `implements Foo` so multi-interface
+    // clauses like `implements Serializable, Foo` are matched too.
+    const inheritanceMatch = trimmed.match(/^(extends|implements)\s+([A-Za-z_$][A-Za-z0-9_$]*)$/);
+    const termPart = inheritanceMatch
+      ? `/\\b${inheritanceMatch[1]}\\b[^{;]*\\b${inheritanceMatch[2]}\\b/`
+      : `"${trimmed}"`;
+
+    return `repo:${location.owner}/${location.repo}${extPart} ${termPart}`;
+  }
+
+  buildSearchPageUrl(location: SourceLocation, query: string): string {
+    const q = this.formatGitHubSearchQuery(location, query);
+    return `https://github.com/search?q=${encodeURIComponent(q)}&type=code`;
+  }
+
+  buildCodeSearchRequest(
+    location: SourceLocation,
+    query: string,
+    fileExtension?: string,
+  ): HostCodeSearchRequest {
+    const q = this.formatGitHubSearchQuery(location, query, fileExtension);
+    return {
+      url: `https://github.com/search?q=${encodeURIComponent(q)}&type=code`,
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+    };
+  }
+
+  parseCodeSearchResponse(
+    status: number,
+    bodyText: string,
+    _location: SourceLocation,
+    searchPageUrl?: string,
+  ): CodeSearchResult {
+    if (status === 401 || status === 403) {
+      return { matches: [], authRequired: true, searchPageUrl };
+    }
+    if (status === 429) {
+      return { matches: [], rateLimited: true, searchPageUrl };
+    }
+    if (status < 200 || status >= 300) {
+      return {
+        matches: [],
+        error: `GitHub code search failed (HTTP ${status}).`,
+        searchPageUrl,
+      };
+    }
+
+    try {
+      const data = JSON.parse(bodyText);
+      const route = data?.payload?.blackbirdSearchRoute ?? data?.payload ?? data;
+      if (route?.logged_in === false) {
+        return { matches: [], authRequired: true, searchPageUrl };
+      }
+
+      const rawResults = Array.isArray(route?.results) ? route.results : [];
+      const matches: CodeSearchFileMatch[] = [];
+
+      for (const item of rawResults) {
+        const rawPath = typeof item?.path === 'string' ? item.path.replace(/^\/+/, '') : '';
+        if (!rawPath) continue;
+
+        const chunks: CodeSearchChunk[] = [];
+        const rawSnippets = Array.isArray(item?.snippets)
+          ? item.snippets
+          : Array.isArray(item?.term_matches)
+            ? item.term_matches
+            : [];
+        for (const snippet of rawSnippets) {
+          const rawLines = Array.isArray(snippet?.lines) ? snippet.lines : [];
+          const text = rawLines
+            .map((line: unknown) =>
+              typeof line === 'string' ? line.replace(/<\/?mark[^>]*>/g, '') : '',
+            )
+            .join('\n');
+          const lineStart =
+            typeof snippet?.starting_line_number === 'number' && snippet.starting_line_number > 0
+              ? snippet.starting_line_number
+              : typeof snippet?.line_number === 'number' && snippet.line_number > 0
+                ? snippet.line_number
+                : 1;
+          if (text) {
+            chunks.push({ lineStart, text });
+          }
+        }
+
+        matches.push({ filePath: rawPath, chunks });
+      }
+
+      return { matches, searchPageUrl };
+    } catch {
+      return {
+        matches: [],
+        error: 'Could not parse GitHub code search response.',
+        searchPageUrl,
+      };
+    }
   }
 
   findLineNumberFromTarget(

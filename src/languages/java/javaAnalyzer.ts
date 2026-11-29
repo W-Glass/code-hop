@@ -2,6 +2,7 @@ import {
   ImportDeclaration,
   LanguageAnalyzer,
   ParsedFile,
+  SymbolDefinition,
   TokenContext,
 } from '../../core/types';
 import { parseJavaFile, sanitizeJavaSource } from './javaParser';
@@ -261,6 +262,77 @@ export class JavaAnalyzer implements LanguageAnalyzer {
     fetchFile: (repoFilePath: string) => Promise<string | null>,
   ): Promise<string[]> {
     return discoverJavaAdditionalSourceRoots(sourceRoot, fetchFile);
+  }
+
+  buildSubtypeSearchQueries(symbol: SymbolDefinition): string[] {
+    if (symbol.kind === 'class') {
+      return [`extends ${symbol.name}`];
+    }
+    if (symbol.kind === 'interface') {
+      return [`implements ${symbol.name}`, `extends ${symbol.name}`];
+    }
+    return [];
+  }
+
+  findSubtypesInParsedFile(
+    parsedFile: ParsedFile,
+    targetTypeName: string,
+    targetPackage?: string,
+  ): Array<{ symbol: SymbolDefinition; relation: 'extends' | 'implements' }> {
+    const results: Array<{ symbol: SymbolDefinition; relation: 'extends' | 'implements' }> = [];
+    if (!targetTypeName) {
+      return results;
+    }
+
+    // If the file is in a different package and explicitly imports a different class
+    // with the same simple name, ignore it to avoid false positives.
+    if (targetPackage && parsedFile.packageName && parsedFile.packageName !== targetPackage) {
+      const conflictingImport = parsedFile.imports.find(
+        (imp) =>
+          !imp.isStatic &&
+          !imp.isWildcard &&
+          imp.typeName === targetTypeName &&
+          imp.packageName &&
+          imp.packageName !== targetPackage &&
+          !imp.packageName.startsWith(`${targetPackage}.`),
+      );
+      if (conflictingImport) {
+        return results;
+      }
+    }
+
+    const escapedTarget = targetTypeName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const implementsPattern = new RegExp(`\\bimplements\\b[^{]*\\b${escapedTarget}\\b`);
+
+    for (const sym of parsedFile.symbols) {
+      if (
+        sym.kind !== 'class' &&
+        sym.kind !== 'interface' &&
+        sym.kind !== 'enum' &&
+        sym.kind !== 'record'
+      ) {
+        continue;
+      }
+      if (!sym.superTypes || !sym.superTypes.includes(targetTypeName)) {
+        continue;
+      }
+
+      let relation: 'extends' | 'implements' = 'extends';
+      if (sym.kind !== 'interface') {
+        const startIdx = Math.max(0, sym.line - 1);
+        const endIdx = Math.min(parsedFile.lines.length, sym.line + 5);
+        const headerSlice = sanitizeJavaSource(parsedFile.lines.slice(startIdx, endIdx).join('\n'));
+        const braceIdx = headerSlice.indexOf('{');
+        const headerText = braceIdx !== -1 ? headerSlice.slice(0, braceIdx) : headerSlice;
+        if (implementsPattern.test(headerText)) {
+          relation = 'implements';
+        }
+      }
+
+      results.push({ symbol: sym, relation });
+    }
+
+    return results;
   }
 
   extractTokenContext(lineText: string, column: number, lineNumber: number): TokenContext | null {

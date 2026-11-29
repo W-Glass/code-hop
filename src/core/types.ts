@@ -81,6 +81,61 @@ export interface NavigationTarget {
 
 export type FileFetcher = (location: SourceLocation) => Promise<string | null>;
 
+export interface HostCodeSearchRequest {
+  url: string;
+  method: 'GET' | 'POST';
+  headers?: Record<string, string>;
+  body?: string;
+}
+
+export interface HostCodeSearchHttpResponse {
+  ok: boolean;
+  status: number;
+  body: string;
+}
+
+export type CodeSearchExecutor = (
+  request: HostCodeSearchRequest,
+) => Promise<HostCodeSearchHttpResponse>;
+
+export interface CodeSearchChunk {
+  lineStart: number;
+  text: string;
+  matchedLines?: number[];
+}
+
+export interface CodeSearchFileMatch {
+  filePath: string;
+  chunks: CodeSearchChunk[];
+}
+
+export interface CodeSearchResult {
+  matches: CodeSearchFileMatch[];
+  authRequired?: boolean;
+  rateLimited?: boolean;
+  error?: string;
+  searchPageUrl?: string;
+}
+
+export interface SubtypeMatch {
+  name: string;
+  kind: SymbolKind;
+  location: SourceLocation;
+  url: string;
+  relation: 'extends' | 'implements';
+  filePath: string;
+}
+
+export interface SubtypeSearchResult {
+  targetTypeName: string;
+  targetKind: SymbolKind;
+  subtypes: SubtypeMatch[];
+  authRequired?: boolean;
+  rateLimited?: boolean;
+  error?: string;
+  searchPageUrl?: string;
+}
+
 export interface LanguageAnalyzer {
   readonly id: string;
   readonly extensions: string[];
@@ -97,6 +152,12 @@ export interface LanguageAnalyzer {
     sourceRoot: string,
     fetchFile: (repoFilePath: string) => Promise<string | null>,
   ): Promise<string[]>;
+  buildSubtypeSearchQueries?(symbol: SymbolDefinition): string[];
+  findSubtypesInParsedFile?(
+    parsedFile: ParsedFile,
+    targetTypeName: string,
+    targetPackage?: string,
+  ): Array<{ symbol: SymbolDefinition; relation: 'extends' | 'implements' }>;
   extractTokenContext(lineText: string, column: number, lineNumber: number): TokenContext | null;
 }
 
@@ -108,7 +169,21 @@ export interface CodeHostAdapter {
   buildRawFileUrl(location: SourceLocation): string;
   buildBlobUrl(location: SourceLocation): string;
   extractCodeFromDocument(doc: Document, currentFilePath?: string): string | null;
+  getCodeLineSelector?(): string;
   findCodeLineElement(doc: Document, lineNumber: number): HTMLElement | null;
+  scrollToLine?(doc: Document, win: Window, lineNumber: number): boolean;
+  buildSearchPageUrl?(location: SourceLocation, query: string): string;
+  buildCodeSearchRequest?(
+    location: SourceLocation,
+    query: string,
+    fileExtension?: string,
+  ): HostCodeSearchRequest;
+  parseCodeSearchResponse?(
+    status: number,
+    bodyText: string,
+    location: SourceLocation,
+    searchPageUrl?: string,
+  ): CodeSearchResult;
   findLineNumberFromTarget(target: EventTarget | null, doc: Document): {
     lineNumber: number;
     lineElement: HTMLElement;

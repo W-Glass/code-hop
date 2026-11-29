@@ -411,7 +411,9 @@ export function parseJavaFile(content: string, filePath: string): ParsedFile {
       prev = clean;
       clean = clean.replace(/<[^<>]*>/g, '');
     }
-    const keywordsRemoved = clean.replace(/\b(extends|implements|permits)\b/g, ',');
+    // Strip sealed `permits ...` clause (those are subtypes, not supertypes)
+    clean = clean.replace(/\bpermits\b[\s\S]*$/, '');
+    const keywordsRemoved = clean.replace(/\b(extends|implements)\b/g, ',');
     for (const part of keywordsRemoved.split(',')) {
       const normalized = normalizeTypeName(part);
       if (normalized && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(normalized) && !JAVA_KEYWORDS.has(normalized)) {

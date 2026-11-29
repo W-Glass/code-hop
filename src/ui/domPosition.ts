@@ -102,9 +102,10 @@ function findCodeLineAtPoint(
   clientX: number,
   clientY: number,
 ): { lineNumber: number; lineElement: HTMLElement; lineText: string } | null {
-  const candidates = doc.querySelectorAll<HTMLElement>(
-    '.react-file-line, .react-code-line-contents, td.blob-code-inner, [id^="LC"]',
-  );
+  const selector =
+    adapter.getCodeLineSelector?.() ??
+    '.react-file-line, .react-code-line-contents, td.blob-code-inner, [id^="LC"]';
+  const candidates = doc.querySelectorAll<HTMLElement>(selector);
   if (candidates.length === 0) {
     return null;
   }
@@ -309,9 +310,15 @@ export function resolveCodePositionFromMouseEvent(
   }
 
   const { lineNumber, lineElement } = lineInfo;
-  const lineText =
+  const fullFileLine =
     fullFileLines && lineNumber >= 1 && lineNumber <= fullFileLines.length
       ? fullFileLines[lineNumber - 1]
+      : undefined;
+  const lineText =
+    fullFileLine !== undefined
+      ? fullFileLine.includes('\t') && lineInfo.lineText.length > fullFileLine.length
+        ? lineInfo.lineText
+        : fullFileLine
       : lineInfo.lineText;
 
   if (!lineText) {

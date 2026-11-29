@@ -25,7 +25,7 @@ const chromeBinary = process.env.CHROME_BINARY;
 export default defineConfig({
   manifest: ({ browser }) => ({
     name: 'Code Hop',
-    description: 'IDE-like Ctrl+Click code navigation for GitHub',
+    description: 'IDE-like Ctrl+Click code navigation for GitHub and Bitbucket',
     version: '0.1.0',
     icons: {
       16: 'icon/16.png',
@@ -38,6 +38,7 @@ export default defineConfig({
     host_permissions: [
       'https://github.com/*',
       'https://raw.githubusercontent.com/*',
+      'https://bitbucket.org/*',
     ],
     ...(browser === 'firefox'
       ? {

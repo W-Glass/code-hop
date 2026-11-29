@@ -2,7 +2,7 @@
 
 IDE-like `Ctrl+Click` (`Cmd+Click` on macOS) code navigation browser extension built with **TypeScript** and **WXT**.
 
-Currently supports **Java** source files on **GitHub** in **Firefox** (and Chromium browsers), with a modular architecture designed to expand to GitLab, Bitbucket, and additional programming languages.
+Currently supports **Java** source files on **GitHub** and **Bitbucket Cloud** (`bitbucket.org`) in **Firefox** and Chromium browsers, with a modular architecture designed to expand to GitLab and additional programming languages.
 
 ## Features
 
@@ -19,14 +19,16 @@ Currently supports **Java** source files on **GitHub** in **Firefox** (and Chrom
 ## Project Structure
 
 - `entrypoints/`
-  - `background.ts`: Background script that fetches raw files from `raw.githubusercontent.com` with an in-memory LRU cache.
-  - `content.ts`: Content script matching GitHub pages and wiring up `IndexManager` and `NavigationController`.
+  - `background.ts`: Background script that fetches raw files from `raw.githubusercontent.com` and `bitbucket.org` with an in-memory LRU cache.
+  - `content.ts`: Content script matching GitHub and Bitbucket pages and wiring up `IndexManager` and `NavigationController`.
 - `src/core/`
   - `types.ts`: Core interfaces (`LanguageAnalyzer`, `CodeHostAdapter`, `ParsedFile`, `SymbolDefinition`, `NavigationTarget`).
   - `indexManager.ts`: Scoped indexing of the current file + direct imports and symbol resolution engine.
 - `src/languages/java/`
   - `javaParser.ts`: Custom Java source sanitizer and declaration/variable parser.
   - `javaAnalyzer.ts`: Java implementation of `LanguageAnalyzer` (package root inference, import path resolution, token context extraction).
+- `src/platforms/bitbucket/`
+  - `bitbucketAdapter.ts`: Bitbucket Cloud implementation of `CodeHostAdapter` (`/src/` & `/raw/` URL handling, `#lines-N` anchors, and Monaco editor DOM mapping).
 - `src/platforms/github/`
   - `githubAdapter.ts`: GitHub implementation of `CodeHostAdapter` (blob/raw URL handling and GitHub React/classic DOM extraction).
 - `src/ui/`

@@ -1,11 +1,15 @@
 import {
   CodeHostAdapter,
+  CodeSearchExecutor,
+  CodeSearchFileMatch,
   FileFetcher,
   ImportDeclaration,
   LanguageAnalyzer,
   NavigationTarget,
   ParsedFile,
   SourceLocation,
+  SubtypeMatch,
+  SubtypeSearchResult,
   SymbolDefinition,
   TokenContext,
 } from './types';
@@ -13,12 +17,14 @@ import {
 export interface IndexManagerOptions {
   maxCachedFiles?: number;
   concurrency?: number;
+  codeSearcher?: CodeSearchExecutor;
 }
 
 export class IndexManager {
   private readonly analyzers: LanguageAnalyzer[];
   private readonly adapters: CodeHostAdapter[];
   private readonly fetcher: FileFetcher;
+  private readonly codeSearcher?: CodeSearchExecutor;
   private readonly maxCachedFiles: number;
   private readonly concurrency: number;
 
@@ -40,6 +46,8 @@ export class IndexManager {
   private readonly inFlightRootDiscovery = new Map<string, Promise<string[]>>();
   /** Remembers which source root resolved a given package name within a repo */
   private readonly packageRootHintCache = new Map<string, string>();
+  /** Caches successful on-demand subtype search results per repo + file + type name */
+  private readonly subtypeSearchCache = new Map<string, SubtypeSearchResult>();
 
   private currentLocation: SourceLocation | null = null;
   private currentParsedFile: ParsedFile | null = null;
@@ -54,6 +62,7 @@ export class IndexManager {
     this.analyzers = analyzers;
     this.adapters = adapters;
     this.fetcher = fetcher;
+    this.codeSearcher = options.codeSearcher;
     this.maxCachedFiles = options.maxCachedFiles ?? 150;
     this.concurrency = options.concurrency ?? 3;
   }
@@ -80,6 +89,14 @@ export class IndexManager {
 
   getCurrentSourceRoot(): string {
     return this.currentSourceRoot;
+  }
+
+  async fetchFileContent(location: SourceLocation): Promise<string | null> {
+    try {
+      return await this.fetcher(location);
+    } catch {
+      return null;
+    }
   }
 
   private buildRepoKey(loc: SourceLocation): string {
@@ -1180,6 +1197,213 @@ export class IndexManager {
       ) ?? file.symbols.find((s) => s.kind === 'field' && s.name === receiverName);
 
     return field?.typeName;
+  }
+
+  async findSubtypes(symbol: SymbolDefinition): Promise<SubtypeSearchResult> {
+    const baseResult: SubtypeSearchResult = {
+      targetTypeName: symbol.name,
+      targetKind: symbol.kind,
+      subtypes: [],
+    };
+
+    if (!this.currentLocation || !this.currentParsedFile) {
+      return baseResult;
+    }
+
+    const location = this.currentLocation;
+    const parsedFile = this.currentParsedFile;
+    const adapter = this.getAdapterById(location.host);
+    const analyzer = this.getAnalyzerForFile(location.filePath);
+    if (!adapter || !analyzer || !analyzer.findSubtypesInParsedFile) {
+      return baseResult;
+    }
+
+    const cacheKey = `${this.buildCacheKey(location)}::subtypes::${symbol.name}`;
+    const cached = this.subtypeSearchCache.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+
+    const queries = analyzer.buildSubtypeSearchQueries?.(symbol) ?? [`extends ${symbol.name}`];
+    const primaryQuery = queries[0] ?? `extends ${symbol.name}`;
+    const searchPageUrl = adapter.buildSearchPageUrl?.(location, primaryQuery);
+    const primaryExt = analyzer.extensions[0]?.replace(/^\./, '');
+
+    const collected: SubtypeMatch[] = [];
+    const seenKeys = new Set<string>();
+    const addSubtype = (
+      filePath: string,
+      subSym: SymbolDefinition,
+      relation: 'extends' | 'implements',
+    ) => {
+      const cleanPath = filePath.replace(/^\/+/, '');
+      const dedupeKey = `${cleanPath}:${subSym.line}:${subSym.name}`;
+      if (seenKeys.has(dedupeKey)) {
+        return;
+      }
+      seenKeys.add(dedupeKey);
+      const targetLoc: SourceLocation = {
+        ...location,
+        filePath: cleanPath,
+        line: subSym.line,
+      };
+      collected.push({
+        name: subSym.name,
+        kind: subSym.kind,
+        location: targetLoc,
+        url: adapter.buildBlobUrl(targetLoc),
+        relation,
+        filePath: cleanPath,
+      });
+    };
+
+    // 1. Check same-file nested/sibling types first
+    const sameFileMatches = analyzer.findSubtypesInParsedFile(
+      parsedFile,
+      symbol.name,
+      parsedFile.packageName,
+    );
+    for (const m of sameFileMatches) {
+      if (m.symbol.name !== symbol.name || m.symbol.line !== symbol.line) {
+        addSubtype(location.filePath, m.symbol, m.relation);
+      }
+    }
+
+    // 2. Run on-demand host code search across the repository
+    let authRequired = false;
+    let rateLimited = false;
+    let error: string | undefined;
+
+    if (
+      this.codeSearcher &&
+      adapter.buildCodeSearchRequest &&
+      adapter.parseCodeSearchResponse &&
+      queries.length > 0
+    ) {
+      const candidateFiles = new Map<string, CodeSearchFileMatch>();
+      const cleanCurrentPath = location.filePath.replace(/^\/+/, '');
+
+      for (const query of queries) {
+        const req = adapter.buildCodeSearchRequest(location, query, primaryExt);
+        const querySearchUrl = adapter.buildSearchPageUrl?.(location, query) ?? searchPageUrl;
+        try {
+          const httpRes = await this.codeSearcher(req);
+          const parsedSearch = adapter.parseCodeSearchResponse(
+            httpRes.status,
+            httpRes.body,
+            location,
+            querySearchUrl,
+          );
+          if (parsedSearch.authRequired) {
+            authRequired = true;
+            break;
+          }
+          if (parsedSearch.rateLimited) {
+            rateLimited = true;
+            break;
+          }
+          if (parsedSearch.error && !error) {
+            error = parsedSearch.error;
+          }
+          for (const fileMatch of parsedSearch.matches) {
+            const cleanPath = fileMatch.filePath.replace(/^\/+/, '');
+            if (!cleanPath || cleanPath === cleanCurrentPath || !analyzer.matchesFile(cleanPath)) {
+              continue;
+            }
+            const existing = candidateFiles.get(cleanPath);
+            if (existing) {
+              existing.chunks.push(...fileMatch.chunks);
+            } else {
+              candidateFiles.set(cleanPath, {
+                filePath: cleanPath,
+                chunks: [...fileMatch.chunks],
+              });
+            }
+          }
+        } catch {
+          if (!error) {
+            error = 'Code search request failed.';
+          }
+        }
+      }
+
+      // 3. Verify candidate files by fetching & parsing (bounded concurrency & cap)
+      const MAX_VERIFY_FILES = 20;
+      const candidatesList = Array.from(candidateFiles.values()).slice(0, MAX_VERIFY_FILES);
+      let nextIdx = 0;
+
+      const worker = async () => {
+        while (nextIdx < candidatesList.length) {
+          const currentIdx = nextIdx++;
+          const candidate = candidatesList[currentIdx];
+          const candidateLoc: SourceLocation = {
+            ...location,
+            filePath: candidate.filePath,
+          };
+
+          const candidateParsed = await this.fetchAndParseFile(candidateLoc, analyzer);
+          if (candidateParsed) {
+            const verified = analyzer.findSubtypesInParsedFile!(
+              candidateParsed,
+              symbol.name,
+              parsedFile.packageName,
+            );
+            for (const m of verified) {
+              addSubtype(candidate.filePath, m.symbol, m.relation);
+            }
+            continue;
+          }
+
+          // Fallback: if raw file fetch failed (e.g. default branch differs from viewed commit),
+          // inspect the returned search chunks directly.
+          for (const chunk of candidate.chunks) {
+            const chunkParsed = analyzer.parseFile(chunk.text, candidate.filePath);
+            const chunkMatches = analyzer.findSubtypesInParsedFile!(
+              chunkParsed,
+              symbol.name,
+              parsedFile.packageName,
+            );
+            for (const m of chunkMatches) {
+              addSubtype(
+                candidate.filePath,
+                { ...m.symbol, line: m.symbol.line + Math.max(0, chunk.lineStart - 1) },
+                m.relation,
+              );
+            }
+          }
+        }
+      };
+
+      const workerCount = Math.min(this.concurrency, candidatesList.length);
+      if (workerCount > 0) {
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      }
+    }
+
+    const cleanCurrentPath = location.filePath.replace(/^\/+/, '');
+    collected.sort((a, b) => {
+      const aSame = a.filePath === cleanCurrentPath ? 0 : 1;
+      const bSame = b.filePath === cleanCurrentPath ? 0 : 1;
+      if (aSame !== bSame) return aSame - bSame;
+      const nameCmp = a.name.localeCompare(b.name);
+      return nameCmp !== 0 ? nameCmp : a.filePath.localeCompare(b.filePath);
+    });
+
+    const result: SubtypeSearchResult = {
+      targetTypeName: symbol.name,
+      targetKind: symbol.kind,
+      subtypes: collected,
+      authRequired: authRequired || undefined,
+      rateLimited: rateLimited || undefined,
+      error: collected.length === 0 ? error : undefined,
+      searchPageUrl,
+    };
+
+    if (!authRequired && !rateLimited && !error) {
+      this.subtypeSearchCache.set(cacheKey, result);
+    }
+
+    return result;
   }
 
   private createNavigationTarget(

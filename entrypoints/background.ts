@@ -8,6 +8,20 @@ export interface FetchRawFileResponse {
   content: string | null;
 }
 
+export interface SearchCodeMessage {
+  type: 'CODE_HOP_SEARCH_CODE';
+  url: string;
+  method: 'GET' | 'POST';
+  headers?: Record<string, string>;
+  body?: string;
+}
+
+export interface SearchCodeResponse {
+  ok: boolean;
+  status: number;
+  body: string;
+}
+
 const rawFileCache = new Map<string, string | null>();
 const inFlightRequests = new Map<string, Promise<FetchRawFileResponse>>();
 const MAX_RAW_CACHE_SIZE = 200;
@@ -39,12 +53,37 @@ function parseRetryAfterMs(headerValue: string | null): number {
 
 export default defineBackground(() => {
   browser.runtime.onMessage.addListener(
-    (message: unknown): Promise<FetchRawFileResponse> | undefined => {
-      if (
-        typeof message !== 'object' ||
-        message === null ||
-        (message as FetchRawFileMessage).type !== 'CODE_HOP_FETCH_RAW_FILE'
-      ) {
+    (message: unknown): Promise<FetchRawFileResponse | SearchCodeResponse> | undefined => {
+      if (typeof message !== 'object' || message === null) {
+        return undefined;
+      }
+
+      const msgType = (message as { type?: string }).type;
+
+      if (msgType === 'CODE_HOP_SEARCH_CODE') {
+        const { url, method, headers, body } = message as SearchCodeMessage;
+        return fetch(url, {
+          method,
+          headers,
+          body,
+          credentials: 'include',
+        })
+          .then(async (res): Promise<SearchCodeResponse> => {
+            const text = await res.text();
+            return {
+              ok: res.ok,
+              status: res.status,
+              body: text,
+            };
+          })
+          .catch((): SearchCodeResponse => ({
+            ok: false,
+            status: 0,
+            body: '',
+          }));
+      }
+
+      if (msgType !== 'CODE_HOP_FETCH_RAW_FILE') {
         return undefined;
       }
 
@@ -63,7 +102,17 @@ export default defineBackground(() => {
         return existing;
       }
 
-      const request = fetch(url, { credentials: 'same-origin' })
+      let credentials: RequestCredentials = 'same-origin';
+      try {
+        const host = new URL(url).hostname;
+        if (host === 'bitbucket.org' || host === 'www.bitbucket.org') {
+          credentials = 'include';
+        }
+      } catch {
+        // keep default credentials
+      }
+
+      const request = fetch(url, { credentials })
         .then(async (res): Promise<FetchRawFileResponse> => {
           if (res.status === 429 || res.status >= 500) {
             backoffUntil = Date.now() + parseRetryAfterMs(res.headers.get('retry-after'));
