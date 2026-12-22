@@ -281,12 +281,18 @@ export class GitHubAdapter implements CodeHostAdapter {
     const extPart = cleanExt ? ` path:*.${cleanExt}` : '';
     const trimmed = query.trim();
 
-    // Use GitHub Blackbird regex for `extends Foo` / `implements Foo` so multi-interface
-    // clauses like `implements Serializable, Foo` are matched too.
+    // Use GitHub Blackbird regex for `extends Foo` / `implements Foo`, Kotlin `: Foo`,
+    // and Python `(Foo)` class inheritance so multi-base clauses match too.
     const inheritanceMatch = trimmed.match(/^(extends|implements)\s+([A-Za-z_$][A-Za-z0-9_$]*)$/);
+    const kotlinColonMatch = trimmed.match(/^:\s*([A-Za-z_$][A-Za-z0-9_$]*)$/);
+    const pythonBaseMatch = trimmed.match(/^\(([A-Za-z_][A-Za-z0-9_]*)\)$/);
     const termPart = inheritanceMatch
       ? `/\\b${inheritanceMatch[1]}\\b[^{;]*\\b${inheritanceMatch[2]}\\b/`
-      : `"${trimmed}"`;
+      : kotlinColonMatch
+        ? `/:[^{;]*\\b${kotlinColonMatch[1]}\\b/`
+        : pythonBaseMatch
+          ? `/\\bclass\\s+[A-Za-z_][A-Za-z0-9_]*\\([^)]*\\b${pythonBaseMatch[1]}\\b/`
+          : `"${trimmed}"`;
 
     return `repo:${location.owner}/${location.repo}${extPart} ${termPart}`;
   }

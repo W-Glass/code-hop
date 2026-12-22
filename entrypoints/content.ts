@@ -6,6 +6,9 @@ import {
   SourceLocation,
 } from '../src/core/types';
 import { javaAnalyzer } from '../src/languages/java/javaAnalyzer';
+import { javascriptAnalyzer, typescriptAnalyzer } from '../src/languages/jsts/jstsAnalyzer';
+import { kotlinAnalyzer } from '../src/languages/kotlin/kotlinAnalyzer';
+import { pythonAnalyzer } from '../src/languages/python/pythonAnalyzer';
 import { bitbucketAdapter } from '../src/platforms/bitbucket/bitbucketAdapter';
 import { githubAdapter } from '../src/platforms/github/githubAdapter';
 import { NavigationController } from '../src/ui/navigationController';
@@ -102,7 +105,7 @@ export default defineContentScript({
   runAt: 'document_idle',
   main(ctx) {
     const indexManager = new IndexManager(
-      [javaAnalyzer],
+      [javaAnalyzer, kotlinAnalyzer, typescriptAnalyzer, javascriptAnalyzer, pythonAnalyzer],
       adapters,
       fetchRawFile,
       { codeSearcher: executeCodeSearch },

@@ -2,7 +2,7 @@
 
 IDE-like `Ctrl+Click` (`Cmd+Click` on macOS) code navigation browser extension built with **TypeScript** and **WXT**.
 
-Currently supports **Java** source files on **GitHub** and **Bitbucket Cloud** (`bitbucket.org`) in **Firefox** and Chromium browsers, with a modular architecture designed to expand to GitLab and additional programming languages.
+Currently supports **Java**, **Kotlin**, **TypeScript**, **JavaScript**, and **Python** source files on **GitHub** and **Bitbucket Cloud** (`bitbucket.org`) in **Firefox** and Chromium browsers, with a modular architecture designed to expand to GitLab and additional programming languages.
 
 ## Features
 
@@ -24,9 +24,11 @@ Currently supports **Java** source files on **GitHub** and **Bitbucket Cloud** (
 - `src/core/`
   - `types.ts`: Core interfaces (`LanguageAnalyzer`, `CodeHostAdapter`, `ParsedFile`, `SymbolDefinition`, `NavigationTarget`).
   - `indexManager.ts`: Scoped indexing of the current file + direct imports and symbol resolution engine.
-- `src/languages/java/`
-  - `javaParser.ts`: Custom Java source sanitizer and declaration/variable parser.
-  - `javaAnalyzer.ts`: Java implementation of `LanguageAnalyzer` (package root inference, import path resolution, token context extraction).
+- `src/languages/`
+  - `java/`: Custom Java parser, analyzer, and Gradle/Maven multi-module discovery.
+  - `kotlin/`: Custom Kotlin parser and analyzer (supporting `.kt`/`.kts`, Kotlin-to-Java interop, and Gradle/Maven multi-module discovery).
+  - `jsts/`: Custom TypeScript and JavaScript parser and analyzers (supporting `.ts`/`.tsx`/`.js`/`.jsx`/`.mts`/`.mjs`/`.cjs`, relative imports with extension & `/index` probing, ES modules, and CommonJS `require`).
+  - `python/`: Custom indentation-aware Python parser and analyzer (supporting `.py`/`.pyi`, relative & absolute imports, `src/` and flat layouts, `__init__.py` packages, `self`/`cls`/`super()`, type annotations, and class/Protocol/Enum subtype search).
 - `src/platforms/bitbucket/`
   - `bitbucketAdapter.ts`: Bitbucket Cloud implementation of `CodeHostAdapter` (`/src/` & `/raw/` URL handling, `#lines-N` anchors, and Monaco editor DOM mapping).
 - `src/platforms/github/`

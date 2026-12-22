@@ -3,6 +3,13 @@ const SOURCE_ROOT_SUFFIXES = [
   'src/test/java',
   'src/it/java',
   'src/testFixtures/java',
+  'src/main/kotlin',
+  'src/test/kotlin',
+  'src/commonMain/kotlin',
+  'src/commonTest/kotlin',
+  'src/jvmMain/kotlin',
+  'src/jvmTest/kotlin',
+  'src/kotlin',
   'src/java',
   'src',
 ];
@@ -161,6 +168,7 @@ export function parseMavenModules(pomContent: string): string[] {
 export async function discoverJavaAdditionalSourceRoots(
   sourceRoot: string,
   fetchFile: (repoFilePath: string) => Promise<string | null>,
+  targetSourceSuffixes: string[] = ['src/main/java'],
 ): Promise<string[]> {
   const info = extractModuleDir(sourceRoot);
   if (!info) {
@@ -198,7 +206,9 @@ export async function discoverJavaAdditionalSourceRoots(
 
     for (const dep of deps) {
       if (dep.modulePath !== moduleDir) {
-        addRoot(`${dep.modulePath}/src/main/java`);
+        for (const suffix of targetSourceSuffixes) {
+          addRoot(`${dep.modulePath}/${suffix}`);
+        }
       }
       if (dep.isTestFixtures && isTestContext) {
         addRoot(`${dep.modulePath}/src/testFixtures/java`);
@@ -252,10 +262,12 @@ export async function discoverJavaAdditionalSourceRoots(
     for (const artifactId of depArtifacts) {
       const targetModDir = modulePathByName.get(artifactId);
       if (targetModDir && targetModDir !== moduleDir) {
-        const root = `${targetModDir}/src/main/java`;
-        if (!seen.has(root)) {
-          seen.add(root);
-          roots.push(root);
+        for (const suffix of targetSourceSuffixes) {
+          const root = `${targetModDir}/${suffix}`;
+          if (!seen.has(root)) {
+            seen.add(root);
+            roots.push(root);
+          }
         }
       }
     }

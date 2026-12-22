@@ -13,7 +13,10 @@ export type SymbolKind =
   | 'enum'
   | 'record'
   | 'annotation'
+  | 'object'
+  | 'type'
   | 'method'
+  | 'function'
   | 'constructor'
   | 'field';
 
@@ -43,9 +46,13 @@ export interface ImportDeclaration {
   packageName: string;
   typeName: string;
   memberName?: string;
+  alias?: string;
+  isDefault?: boolean;
+  isNamespace?: boolean;
   isStatic: boolean;
   isWildcard: boolean;
   line: number;
+  endLine?: number;
 }
 
 export interface ParsedFile {

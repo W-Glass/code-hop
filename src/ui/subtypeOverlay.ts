@@ -53,6 +53,10 @@ function getKindBadge(kind: SubtypeMatch['kind']): string {
       return 'R';
     case 'annotation':
       return '@';
+    case 'object':
+      return 'O';
+    case 'type':
+      return 'T';
     default:
       return 'C';
   }

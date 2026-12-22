@@ -20,6 +20,22 @@ export interface IndexManagerOptions {
   codeSearcher?: CodeSearchExecutor;
 }
 
+function isTypeSymbolKind(kind: SymbolDefinition['kind']): boolean {
+  return (
+    kind === 'class' ||
+    kind === 'interface' ||
+    kind === 'enum' ||
+    kind === 'record' ||
+    kind === 'annotation' ||
+    kind === 'object' ||
+    kind === 'type'
+  );
+}
+
+function isCallableSymbolKind(kind: SymbolDefinition['kind']): boolean {
+  return kind === 'method' || kind === 'function';
+}
+
 export class IndexManager {
   private readonly analyzers: LanguageAnalyzer[];
   private readonly adapters: CodeHostAdapter[];
@@ -108,8 +124,8 @@ export class IndexManager {
     return `${this.buildRepoKey(loc)}:${cleanPath}`;
   }
 
-  private buildImportResolutionKey(loc: SourceLocation, impLine: number): string {
-    return `${this.buildCacheKey(loc)}#importL${impLine}`;
+  private buildImportResolutionKey(loc: SourceLocation, imp: ImportDeclaration): string {
+    return `${this.buildCacheKey(loc)}#import:${imp.importedPath}`;
   }
 
   private cacheParsedFile(key: string, parsed: ParsedFile): void {
@@ -143,14 +159,22 @@ export class IndexManager {
     this.cacheParsedFile(key, parsed);
 
     // Filter to likely in-project direct imports (skip JDK/third-party libraries and package wildcards)
-    const directImports = parsed.imports.filter(
-      (imp) =>
-        !analyzer.isExternalStandardImport(imp, parsed.packageName) &&
-        (!imp.isWildcard || imp.isStatic) &&
-        (analyzer.isLikelyProjectImport
-          ? analyzer.isLikelyProjectImport(imp, parsed.packageName)
-          : true),
-    );
+    // Deduplicate by importedPath so multi-binding imports (e.g. `import { a, b } from './utils'`) fetch once.
+    const seenImportPaths = new Set<string>();
+    const directImports = parsed.imports.filter((imp) => {
+      if (
+        analyzer.isExternalStandardImport(imp, parsed.packageName) ||
+        (imp.isWildcard && !imp.isStatic && !imp.isNamespace) ||
+        (analyzer.isLikelyProjectImport && !analyzer.isLikelyProjectImport(imp, parsed.packageName))
+      ) {
+        return false;
+      }
+      if (seenImportPaths.has(imp.importedPath)) {
+        return false;
+      }
+      seenImportPaths.add(imp.importedPath);
+      return true;
+    });
 
     // Prefetch and parse direct imports with bounded concurrency
     const queue = [...directImports];
@@ -307,7 +331,7 @@ export class IndexManager {
         const parsed = await this.fetchAndParseFile(targetLoc, analyzer);
         if (parsed) {
           this.resolvedImportPaths.set(
-            this.buildImportResolutionKey(baseLocation, imp.line),
+            this.buildImportResolutionKey(baseLocation, imp),
             candidatePath,
           );
           if (pkgHintKey) {
@@ -375,7 +399,7 @@ export class IndexManager {
       return existingPromise;
     }
 
-    const effectiveAnalyzer = analyzer ?? this.getAnalyzerForFile(location.filePath);
+    const effectiveAnalyzer = this.getAnalyzerForFile(location.filePath) ?? analyzer;
     if (!effectiveAnalyzer) {
       return null;
     }
@@ -419,8 +443,13 @@ export class IndexManager {
       return null;
     }
 
-    // 1. Clicking on an `import` line
-    if (context.isImportLine) {
+    // 1. Clicking on an `import` line (including continuation lines of multi-line imports)
+    const isInsideImport =
+      context.isImportLine ||
+      currentFile.imports.some(
+        (i) => i.line <= context.line && (i.endLine ?? i.line) >= context.line,
+      );
+    if (isInsideImport) {
       return this.resolveImportLineNavigation(context, location, currentFile, analyzer, adapter);
     }
 
@@ -501,15 +530,24 @@ export class IndexManager {
     analyzer: LanguageAnalyzer,
     adapter: CodeHostAdapter,
   ): Promise<NavigationTarget | null> {
-    const imp = currentFile.imports.find((i) => i.line === context.line);
+    const matchingImports = currentFile.imports.filter(
+      (i) => i.line <= context.line && (i.endLine ?? i.line) >= context.line,
+    );
+    const imp =
+      matchingImports.find(
+        (i) =>
+          i.alias === context.token ||
+          i.memberName === context.token ||
+          i.typeName === context.token,
+      ) ?? matchingImports[0];
     if (!imp || analyzer.isExternalStandardImport(imp, currentFile.packageName)) {
       return null;
     }
-    if (imp.isWildcard && !imp.isStatic) {
+    if (imp.isWildcard && !imp.isStatic && !imp.isNamespace) {
       return null;
     }
 
-    const importKey = this.buildImportResolutionKey(location, imp.line);
+    const importKey = this.buildImportResolutionKey(location, imp);
     let targetPath = this.resolvedImportPaths.get(importKey);
     let parsedTarget: ParsedFile | null = null;
 
@@ -537,15 +575,25 @@ export class IndexManager {
     let symbolName = imp.memberName && imp.memberName !== '*' ? imp.memberName : imp.typeName;
 
     if (parsedTarget) {
-      if (imp.isStatic && imp.memberName && imp.memberName !== '*') {
-        const memberSym = parsedTarget.symbols.find((s) => s.name === imp.memberName);
+      const requestedOriginalName =
+        imp.alias === context.token
+          ? imp.memberName ?? imp.typeName
+          : context.token;
+
+      if (imp.isNamespace) {
+        symbolKind = 'file';
+        symbolName = imp.alias ?? imp.typeName;
+      } else if (imp.memberName && imp.memberName !== '*') {
+        const memberSym =
+          parsedTarget.symbols.find((s) => s.name === requestedOriginalName) ??
+          parsedTarget.symbols.find((s) => s.name === imp.memberName);
         if (memberSym) {
           targetLine = memberSym.line;
           symbolKind = memberSym.kind;
           symbolName = memberSym.name;
         }
       } else {
-        const clickedSym = parsedTarget.symbols.find((s) => s.name === context.token);
+        const clickedSym = parsedTarget.symbols.find((s) => s.name === requestedOriginalName);
         const typeSym =
           clickedSym ?? parsedTarget.symbols.find((s) => s.name === imp.typeName) ?? parsedTarget.symbols[0];
         if (typeSym) {
@@ -576,8 +624,8 @@ export class IndexManager {
     const qualifier = context.qualifier!;
     const memberName = context.token;
 
-    // Case 3a: `this.member`
-    if (qualifier === 'this') {
+    // Case 3a: `this.member` / Python `self.member` / `cls.member`
+    if (qualifier === 'this' || qualifier === 'self' || qualifier === 'cls') {
       const enclosingType = this.findEnclosingType(currentFile, context.line);
       const localMember = this.findMemberInParsedFile(
         currentFile,
@@ -636,6 +684,64 @@ export class IndexManager {
         }
       }
       return null;
+    }
+
+    // Case 3b2: `qualifier` is a namespace or module import
+    // (e.g. `import * as utils from './utils'; utils.format()`, Python `import pkg.utils as u; u.run()`,
+    // or Python `from . import utils; utils.run()`)
+    const namespaceImp =
+      currentFile.imports.find(
+        (imp) =>
+          imp.isNamespace &&
+          (imp.alias === qualifier || imp.typeName === qualifier || imp.importedPath === qualifier) &&
+          !analyzer.isExternalStandardImport(imp, currentFile.packageName),
+      ) ??
+      currentFile.imports.find(
+        (imp) =>
+          !imp.isStatic &&
+          !imp.isWildcard &&
+          (imp.alias === qualifier || (!imp.alias && imp.memberName === qualifier)) &&
+          !analyzer.isExternalStandardImport(imp, currentFile.packageName),
+      );
+    if (namespaceImp) {
+      const sourceRoot = analyzer.inferSourceRoot(currentFile.filePath, currentFile.packageName);
+      const nsFile = await this.resolveAndIndexImport(
+        location,
+        namespaceImp,
+        analyzer,
+        sourceRoot,
+        currentFile.packageName,
+      );
+      if (nsFile) {
+        const expectedModName = namespaceImp.memberName ?? namespaceImp.typeName;
+        const isModuleFile =
+          Boolean(namespaceImp.isNamespace) ||
+          nsFile.filePath.endsWith(`/${expectedModName}.py`) ||
+          nsFile.filePath === `${expectedModName}.py` ||
+          nsFile.filePath.endsWith(`/${expectedModName}/__init__.py`) ||
+          nsFile.filePath === `${expectedModName}/__init__.py`;
+
+        if (isModuleFile) {
+          const nsMember =
+            this.findMemberInParsedFile(
+              nsFile,
+              memberName,
+              context.isMethodCall,
+              undefined,
+              context.argCount,
+            ) ?? nsFile.symbols.find((s) => s.name === memberName);
+          if (nsMember) {
+            return this.createNavigationTarget(
+              adapter,
+              location,
+              nsFile.filePath,
+              nsMember.line,
+              nsMember.name,
+              nsMember.kind,
+            );
+          }
+        }
+      }
     }
 
     // Case 3c: `qualifier` is a local variable, parameter, or field in currentFile
@@ -699,7 +805,7 @@ export class IndexManager {
     if (context.isMethodCall) {
       const enclosingType = this.findEnclosingType(currentFile, context.line);
 
-      // 1a. Same-file method or constructor
+      // 1a. Same-file method, function, constructor, or Kotlin-style class construction `User(...)`
       const sameFileMethod = this.findMemberInParsedFile(
         currentFile,
         token,
@@ -719,6 +825,20 @@ export class IndexManager {
         );
       }
 
+      const sameFileConstructedType = currentFile.symbols.find(
+        (s) => s.name === token && (s.kind === 'class' || s.kind === 'record'),
+      );
+      if (sameFileConstructedType) {
+        return this.createNavigationTarget(
+          adapter,
+          location,
+          currentFile.filePath,
+          sameFileConstructedType.line,
+          sameFileConstructedType.name,
+          sameFileConstructedType.kind,
+        );
+      }
+
       // 1b. Static imports (`import static pkg.Utils.foo;` or `import static pkg.Utils.*;`)
       const staticTarget = await this.resolveStaticImportMember(
         token,
@@ -733,7 +853,37 @@ export class IndexManager {
         return staticTarget;
       }
 
-      // 1c. Superclass methods
+      // 1c. Named / default / aliased imports (JS/TS functions & classes, Kotlin top-level functions & constructors)
+      const namedImportTarget = await this.resolveNamedImportSymbol(
+        token,
+        true,
+        location,
+        currentFile,
+        analyzer,
+        adapter,
+        context.argCount,
+      );
+      if (namedImportTarget) {
+        return namedImportTarget;
+      }
+
+      // 1d. Kotlin-style constructor call without `new` (e.g. `User("Alice")`) for same-package / wildcard types
+      if (/^[A-Z]/.test(token)) {
+        const ctorTypeTarget = await this.resolveTypeTarget(
+          token,
+          true,
+          location,
+          currentFile,
+          analyzer,
+          adapter,
+          context.argCount,
+        );
+        if (ctorTypeTarget) {
+          return ctorTypeTarget;
+        }
+      }
+
+      // 1e. Superclass methods
       if (enclosingType?.superTypes) {
         for (const superType of enclosingType.superTypes) {
           const superMethod = await this.findMemberInTypeName(
@@ -767,13 +917,13 @@ export class IndexManager {
       );
     }
 
-    // 3. Check same-file symbol (type, field, enum constant, method)
+    // 3. Check same-file symbol (type, field, enum constant, method, function)
     const enclosingType = this.findEnclosingType(currentFile, context.line);
     const sameFileSym =
       currentFile.symbols.find(
-        (s) => s.name === token && s.parentType === enclosingType?.name && s.kind !== 'method',
+        (s) => s.name === token && s.parentType === enclosingType?.name && !isCallableSymbolKind(s.kind),
       ) ??
-      currentFile.symbols.find((s) => s.name === token && s.kind !== 'method') ??
+      currentFile.symbols.find((s) => s.name === token && !isCallableSymbolKind(s.kind)) ??
       currentFile.symbols.find((s) => s.name === token);
 
     if (sameFileSym) {
@@ -798,6 +948,19 @@ export class IndexManager {
     );
     if (staticFieldTarget) {
       return staticFieldTarget;
+    }
+
+    // 4b. Check named / default / namespace / aliased imports (JS/TS consts/functions/types, Kotlin aliases/top-level vals)
+    const namedTarget = await this.resolveNamedImportSymbol(
+      token,
+      false,
+      location,
+      currentFile,
+      analyzer,
+      adapter,
+    );
+    if (namedTarget) {
+      return namedTarget;
     }
 
     // 5. Check imported types, wildcard imports, or same-package types
@@ -855,10 +1018,17 @@ export class IndexManager {
       ? typeName.split('.').pop()!
       : typeName;
 
+    // If `simpleTypeName` was imported via an alias (e.g. `import { Foo as Bar }` or `import pkg.Foo as Bar`),
+    // look up the original exported symbol name inside `resolvedFile`.
+    const aliasImport = currentFile.imports.find(
+      (imp) => !imp.isStatic && !imp.isWildcard && imp.alias === simpleTypeName,
+    );
+    const lookupName = aliasImport?.memberName ?? aliasImport?.typeName ?? simpleTypeName;
+
     let sym: SymbolDefinition | undefined;
     if (preferConstructor) {
       const ctors = resolvedFile.symbols.filter(
-        (s) => s.kind === 'constructor' && s.name === simpleTypeName,
+        (s) => s.kind === 'constructor' && (s.name === lookupName || s.parentType === lookupName),
       );
       sym =
         (argCount !== undefined
@@ -868,14 +1038,10 @@ export class IndexManager {
     if (!sym) {
       sym =
         resolvedFile.symbols.find(
-          (s) =>
-            s.name === simpleTypeName &&
-            (s.kind === 'class' ||
-              s.kind === 'interface' ||
-              s.kind === 'enum' ||
-              s.kind === 'record' ||
-              s.kind === 'annotation'),
-        ) ?? resolvedFile.symbols[0];
+          (s) => s.name === lookupName && isTypeSymbolKind(s.kind),
+        ) ??
+        resolvedFile.symbols.find((s) => s.name === lookupName) ??
+        resolvedFile.symbols[0];
     }
 
     const line = sym?.line ?? 1;
@@ -885,7 +1051,7 @@ export class IndexManager {
       location,
       resolvedFile.filePath,
       line,
-      simpleTypeName,
+      sym?.name ?? lookupName,
       kind,
     );
   }
@@ -940,9 +1106,7 @@ export class IndexManager {
 
     // Check superTypes of `preferredParent` within `targetFile`
     const typeSym = targetFile.symbols.find(
-      (s) =>
-        s.name === preferredParent &&
-        (s.kind === 'class' || s.kind === 'interface' || s.kind === 'enum' || s.kind === 'record'),
+      (s) => s.name === preferredParent && isTypeSymbolKind(s.kind),
     );
     if (typeSym?.superTypes) {
       for (const superType of typeSym.superTypes) {
@@ -977,13 +1141,7 @@ export class IndexManager {
 
     // 1. Defined in the contextFile itself?
     const inContext = contextFile.symbols.find(
-      (s) =>
-        (s.name === simpleName || s.name === outerName) &&
-        (s.kind === 'class' ||
-          s.kind === 'interface' ||
-          s.kind === 'enum' ||
-          s.kind === 'record' ||
-          s.kind === 'annotation'),
+      (s) => (s.name === simpleName || s.name === outerName) && isTypeSymbolKind(s.kind),
     );
     if (inContext) {
       return contextFile;
@@ -996,7 +1154,11 @@ export class IndexManager {
       (imp) =>
         !imp.isStatic &&
         !imp.isWildcard &&
-        (imp.typeName === typeName ||
+        (imp.alias === typeName ||
+          imp.alias === outerName ||
+          imp.memberName === typeName ||
+          imp.memberName === outerName ||
+          imp.typeName === typeName ||
           imp.typeName === outerName ||
           imp.importedPath.endsWith(`.${typeName}`) ||
           imp.importedPath.endsWith(`.${outerName}`)),
@@ -1047,7 +1209,7 @@ export class IndexManager {
 
     // 5. Check same-package file in the same directory as `contextFile`
     const samePkgPath = analyzer.resolveSamePackagePath(outerName, contextFile.filePath);
-    if (samePkgPath !== contextFile.filePath) {
+    if (samePkgPath && samePkgPath !== contextFile.filePath) {
       const resolvedSamePkg = await this.fetchAndParseFile(
         { ...location, filePath: samePkgPath, line: undefined },
         analyzer,
@@ -1109,6 +1271,120 @@ export class IndexManager {
     return null;
   }
 
+  private async resolveNamedImportSymbol(
+    localName: string,
+    isMethodCall: boolean,
+    location: SourceLocation,
+    currentFile: ParsedFile,
+    analyzer: LanguageAnalyzer,
+    adapter: CodeHostAdapter,
+    argCount?: number,
+  ): Promise<NavigationTarget | null> {
+    const matchingImports = currentFile.imports.filter(
+      (imp) =>
+        !imp.isStatic &&
+        !analyzer.isExternalStandardImport(imp, currentFile.packageName) &&
+        (imp.alias === localName ||
+          (!imp.alias && (imp.memberName === localName || imp.typeName === localName))),
+    );
+    if (matchingImports.length === 0) {
+      return null;
+    }
+
+    const sourceRoot = analyzer.inferSourceRoot(currentFile.filePath, currentFile.packageName);
+    for (const imp of matchingImports) {
+      const targetFile = await this.resolveAndIndexImport(
+        location,
+        imp,
+        analyzer,
+        sourceRoot,
+        currentFile.packageName,
+      );
+      if (!targetFile) {
+        continue;
+      }
+
+      if (imp.isNamespace) {
+        return this.createNavigationTarget(
+          adapter,
+          location,
+          targetFile.filePath,
+          1,
+          imp.alias ?? localName,
+          'file',
+        );
+      }
+
+      const originalName = imp.memberName && imp.memberName !== '*' ? imp.memberName : imp.typeName;
+
+      if (isMethodCall) {
+        const callable = this.findMemberInParsedFile(
+          targetFile,
+          originalName,
+          true,
+          undefined,
+          argCount,
+        );
+        if (callable) {
+          return this.createNavigationTarget(
+            adapter,
+            location,
+            targetFile.filePath,
+            callable.line,
+            callable.name,
+            callable.kind,
+          );
+        }
+
+        // Constructor call for an imported class (e.g. Kotlin `User("Alice")`)
+        const ctor = targetFile.symbols.find(
+          (s) => s.kind === 'constructor' && (s.name === originalName || s.parentType === originalName),
+        );
+        if (ctor) {
+          return this.createNavigationTarget(
+            adapter,
+            location,
+            targetFile.filePath,
+            ctor.line,
+            ctor.name,
+            ctor.kind,
+          );
+        }
+
+        const classSym = targetFile.symbols.find(
+          (s) => s.name === originalName && isTypeSymbolKind(s.kind),
+        );
+        if (classSym) {
+          return this.createNavigationTarget(
+            adapter,
+            location,
+            targetFile.filePath,
+            classSym.line,
+            classSym.name,
+            classSym.kind,
+          );
+        }
+      }
+
+      const exactSym =
+        targetFile.symbols.find((s) => s.name === originalName && !s.parentType) ??
+        targetFile.symbols.find((s) => s.name === originalName) ??
+        (imp.isDefault ? targetFile.symbols[0] : undefined);
+      if (exactSym) {
+        return this.createNavigationTarget(
+          adapter,
+          location,
+          targetFile.filePath,
+          exactSym.line,
+          exactSym.name,
+          exactSym.kind,
+        );
+      }
+    }
+
+    return null;
+  }
+
   private findMemberInParsedFile(
     file: ParsedFile,
     memberName: string,
@@ -1121,7 +1397,7 @@ export class IndexManager {
     if (candidates.length === 0) return undefined;
 
     if (isMethodCall) {
-      const methods = candidates.filter((s) => s.kind === 'method');
+      const methods = candidates.filter((s) => isCallableSymbolKind(s.kind));
       if (methods.length > 0) {
         const isNotEnclosingCall = (s: SymbolDefinition) =>
           callLine === undefined ||
@@ -1150,8 +1426,8 @@ export class IndexManager {
     }
 
     return (
-      candidates.find((s) => s.kind !== 'method' && s.parentType === preferredParentType) ??
-      candidates.find((s) => s.kind !== 'method') ??
+      candidates.find((s) => !isCallableSymbolKind(s.kind) && s.parentType === preferredParentType) ??
+      candidates.find((s) => !isCallableSymbolKind(s.kind)) ??
       candidates[0]
     );
   }
@@ -1159,11 +1435,7 @@ export class IndexManager {
   private findEnclosingType(file: ParsedFile, line: number): SymbolDefinition | undefined {
     const types = file.symbols.filter(
       (s) =>
-        (s.kind === 'class' ||
-          s.kind === 'interface' ||
-          s.kind === 'enum' ||
-          s.kind === 'record' ||
-          s.kind === 'annotation') &&
+        isTypeSymbolKind(s.kind) &&
         s.line <= line &&
         (s.endLine === undefined || s.endLine >= line),
     );
@@ -1227,7 +1499,8 @@ export class IndexManager {
     const queries = analyzer.buildSubtypeSearchQueries?.(symbol) ?? [`extends ${symbol.name}`];
     const primaryQuery = queries[0] ?? `extends ${symbol.name}`;
     const searchPageUrl = adapter.buildSearchPageUrl?.(location, primaryQuery);
-    const primaryExt = analyzer.extensions[0]?.replace(/^\./, '');
+    const fileExtMatch = location.filePath.match(/\.([A-Za-z0-9]+)$/);
+    const primaryExt = fileExtMatch?.[1]?.toLowerCase() ?? analyzer.extensions[0]?.replace(/^\./, '');
 
     const collected: SubtypeMatch[] = [];
     const seenKeys = new Set<string>();
